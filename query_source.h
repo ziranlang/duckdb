@@ -1,5 +1,6 @@
-/* A provider owns the materialized query and lends flat buffers to the reader.
- * Only plain C data crosses this boundary. Engine handles stay in the provider. */
+/* A provider owns the query and lends flat buffers to the reader, or with FETCH gives
+ * it whole chunks. Only plain C data crosses this boundary. Engine handles stay in the
+ * provider. */
 #ifndef ZIRAN_DUCKDB_QUERY_SOURCE_H
 #define ZIRAN_DUCKDB_QUERY_SOURCE_H
 #include <stdbool.h>
@@ -10,7 +11,11 @@ typedef struct {
   const char *name;
   int type;
   uint8_t width, scale;
+  struct _duckdb_logical_type *logical; /* The whole type, if the provider has it. */
 } zd_source_column;
+
+/* The three ways to fetch a chunk. */
+enum { ZD_FETCH_AT, ZD_FETCH_NEXT, ZD_FETCH_STREAM };
 
 typedef struct {
   void *handle;
@@ -26,16 +31,24 @@ typedef struct {
   char *(*text)(void *, uint64_t, uint64_t, uint64_t *);
   void (*free_text)(void *);
   void *(*legacy)(void *, uint64_t, bool **);
+  void *(*fetch)(void *, uint64_t, int);
+  bool streaming;
 } zd_query_source;
+
 static inline void zd_release_source(zd_query_source *s) {
-  if (s->destroy)
+  if (s->destroy) {
     s->destroy(s->handle);
+  }
   free(s->schema);
 }
 
 static inline bool zd_supported_column(const zd_source_column *c) {
-  if (c->type == DUCKDB_TYPE_DECIMAL)
+  if (c->logical) {
+    return true;
+  }
+  if (c->type == DUCKDB_TYPE_DECIMAL) {
     return c->width && c->width <= 38 && c->scale <= c->width;
+  }
   return (c->type >= DUCKDB_TYPE_BOOLEAN && c->type <= DUCKDB_TYPE_BLOB) ||
          c->type == DUCKDB_TYPE_UHUGEINT;
 }

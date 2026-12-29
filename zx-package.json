@@ -2,9 +2,36 @@
   "format": 1,
   "name": "ziran/duckdb",
   "license": "BSD-3-Clause",
-  "description": "DuckDB date, time, timestamp, HUGEINT and SQL null utilities.",
-  "dependencies": {"ziran/time": "57ba36ac7bebe68ef497690bfbae6999339b3954"},
-  "entries": {"duckdb": {"source": "duckdb.c", "kind": "library"}},
-  "hosts": {"include": ["duckdb.h", "results.h", "query_source.h", "provider.c"]},
-  "assets": ["LICENSE", "LICENSE.duckdb"]
+  "description": "DuckDB values, chunks, callbacks and result readers in C99, with databases, statements, appenders, functions and Arrow data on Linux.",
+  "dependencies": {
+    "ziran/time": "57ba36ac7bebe68ef497690bfbae6999339b3954"
+  },
+  "entries": {
+    "duckdb": {
+      "source": "duckdb.c",
+      "kind": "library"
+    }
+  },
+  "hosts": {
+    "native": "native.json",
+    "include": [
+      "duckdb.h",
+      "results.h",
+      "query_source.h",
+      "provider.c",
+      "engine_ops.h",
+      "engine.h",
+      "callbacks.h",
+      "arrow.h",
+      "engine.c",
+      "bridge.h",
+      "records_provider.h",
+      "callback_provider.h",
+      "arrow_provider.h"
+    ]
+  },
+  "assets": [
+    "LICENSE",
+    "LICENSE.duckdb"
+  ]
 }

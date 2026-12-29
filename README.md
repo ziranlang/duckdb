@@ -11,16 +11,41 @@ int main(void) {
 }
 ```
 
+## The engine in a ZX program
+
+On Linux a ZX image can open real databases with the same header. Get the pinned DuckDB 1.2.2 library, then point `pkg-config` at it when the image runs:
+
+```sh
+python3 -B modules/duckdb/build-linux.py
+export PKG_CONFIG_PATH=$PWD/modules/duckdb/build/linux/lib/pkgconfig
+ziran run client.c
+```
+
+The provider in `engine.c` calls the library. Values, types, vectors and chunks stay in the program's memory, and each call copies the records that it needs. A program that opens no database needs no library.
+
+| Part | Functions | Test |
+| --- | --- | --- |
+| Databases, configuration, results of every column type, statements, pending and streamed queries | `duckdb_open…`, `duckdb_query`, `duckdb_prepare…`, `duckdb_bind_…`, `duckdb_pending_…` | `tests/database.c` |
+
+Differences from a native program:
+
+- DuckDB calls back only on the program's thread. Registering a function, cast, table function or Arrow stream sets `threads = 1` for the database.
+- A MAP or UNION value cannot be bound, appended or passed as a parameter, because the 1.2.2 C interface has no constructor for it.
+- A profiling node is a path from the root. After another query it describes that query's plan.
+- `duckdb_result_arrow_array` needs DuckDB's default Arrow settings.
+
+`python3 -B tests/engine.py` runs each program natively and from a saved image and compares the text.
+
 ## Boxed C values
 
-The adapter uses the MIT DuckDB 1.2.2 `src/main/capi/duckdb_value-c.cpp` semantics with the existing portable date and two-limb integer code. It implements the scalar storage and casts in C99 because the upstream `Value` implementation requires the C++ engine. Handles belong to this module and cannot cross into libduckdb.
+The adapter uses the MIT DuckDB 1.2.2 `src/main/capi/duckdb_value-c.cpp` semantics with the existing portable date and two-limb integer code. It implements the scalar storage and casts in C99 because the upstream `Value` implementation requires the C++ engine. In a native build handles belong to this module and cannot cross into libduckdb.
 
 - Box booleans, signed and unsigned integers through 128 bits, floats, doubles, decimals, dates, times, timestamps, intervals, UUIDs, enums, VARCHAR, BLOB, BIT, VARINT and SQL NULL. Check allocation results and `duckdb_is_null_value` before reading. Destroy each value with `duckdb_destroy_value(&v)`.
 - `duckdb_get_value_type(v)` borrows the type until the value is destroyed. Successful numeric casts can replace both the value and its type. For example, reading `2.5` as `int32` leaves an INTEGER containing `2`. Failed integer casts leave the original intact and return the signed minimum or unsigned zero. Those results can also be valid values.
 - Destroy separately created types with `duckdb_destroy_logical_type`. Enum values own their dictionary independently. Constructors copy input buffers. Free returned strings, aliases, dictionary labels and the `data` of returned BLOB, BIT and VARINT records with `duckdb_free`, even if the source value has already been destroyed.
 - Use valid input layouts, distinct enum labels, representable decimals and finite civil times. Check infinities first. Validity writes require a writable mask of sufficient size. A missing read mask means all rows are valid.
 
-Conversions cover numeric and decimal reads, decimal integer strings, Boolean and UUID text, escaped blobs, bit strings, VARINT magnitudes, and finite timestamp precision and date/time extraction. Use matching getters outside these conversions. This subset excludes engine-dependent casts, general SQL literal parsing, named time zones, catalog registration and SQL execution. The optional query provider below supplies materialized results.
+Conversions cover numeric and decimal reads, decimal integer strings, Boolean and UUID text, escaped blobs, bit strings, VARINT magnitudes, and finite timestamp precision and date/time extraction. Use matching getters outside these conversions. This subset excludes engine-dependent casts, general SQL literal parsing, named time zones, catalog registration and SQL execution. The optional query provider below supplies materialized results to native programs.
 
 ## Structured values
 
@@ -48,7 +73,7 @@ Write at most `duckdb_vector_size()` rows per chunk and set the cardinality with
 
 LIST and MAP use `duckdb_list_entry` offsets and lengths. Reserve child capacity before filling it and set its used size separately. ARRAY children are flattened in row order. STRUCT and UNION fields have their own vectors. Reacquire data and validity pointers after reserve or reset. Reset clears row counts, null masks and string storage. Write fresh rows before reuse. Destroy the chunk with `duckdb_destroy_data_chunk`.
 
-`tests/chunks.h` calls all 23 chunk, vector and string access APIs against DuckDB 1.2.2, native C99 and ZX. It exercises 2,048 rows and grows a LIST of STRUCTs containing ARRAY and VARCHAR fields to 2,081 elements. This interface builds local flat batches. It does not fetch SQL results or append to an engine.
+`tests/chunks.h` calls all 23 chunk, vector and string access APIs against DuckDB 1.2.2, native C99 and ZX. It exercises 2,048 rows and grows a LIST of STRUCTs containing ARRAY and VARCHAR fields to 2,081 elements. This interface builds local flat batches. `tests/database.c` fetches the same chunks from the engine.
 
 ## Materialized query results
 
@@ -64,9 +89,9 @@ Use `duckdb_open`, `duckdb_connect` and `duckdb_query`. Inspect `duckdb_result_e
 
 Choose one access mode per result. Use `duckdb_result_get_chunk` for indexed access or `duckdb_fetch_chunk` for sequential reads. Destroy each copied chunk independently. For legacy reads use `duckdb_value_*`, `duckdb_column_data` and `duckdb_nullmask_data`. Names, internal strings, column buffers and masks are borrowed until result destruction. Free owned VARCHAR, string data and blob data with `duckdb_free`. Destroy each `duckdb_column_logical_type` separately. Legacy VARCHAR reads follow 1.2.2’s NUL-terminated convention. Chunk strings preserve embedded zeros.
 
-Supported columns are BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, DECIMAL, VARCHAR, BLOB, DATE, TIME, TIMESTAMP and INTERVAL. Other schemas return `DUCKDB_ERROR_NOT_IMPLEMENTED`. Streaming, Arrow and prepared statements are outside this interface.
+Supported columns are BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, DECIMAL, VARCHAR, BLOB, DATE, TIME, TIMESTAMP and INTERVAL. Other schemas return `DUCKDB_ERROR_NOT_IMPLEMENTED`. Streaming, Arrow and prepared statements are outside this native provider.
 
-The default header exposes `ziran_duckdb_adopt_result` for hosts supplying a materialized `zd_query_source` as in `provider.c`. Successful adoption transfers the source and its malloc-allocated schema, including for a query error. Failed adoption leaves ownership with the caller. The provider keeps metadata and legacy arrays alive until `destroy`, supplies flat DuckDB vector buffers until `release`, and provides SQL conversion and text allocation callbacks. The native binding is opt-in. Standalone ZX has no bundled SQL engine.
+The default header exposes `ziran_duckdb_adopt_result` for hosts supplying a materialized `zd_query_source` as in `provider.c`. Successful adoption transfers the source and its malloc-allocated schema, including for a query error. Failed adoption leaves ownership with the caller. The provider keeps metadata and legacy arrays alive until `destroy`, supplies flat DuckDB vector buffers until `release`, and provides SQL conversion and text allocation callbacks. The native binding is opt-in.
 
 ## Cast callbacks
 

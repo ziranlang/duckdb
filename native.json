@@ -1,0 +1,7 @@
+{
+  "register": "zx_duckdb_register",
+  "native": {
+    "sources": ["engine.c"],
+    "packages": ["duckdb"]
+  }
+}

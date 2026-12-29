@@ -2569,6 +2569,7 @@ typedef struct _duckdb_function_info {
   void *extra;
   bool failed;
   char *error;
+  int64_t call; /* The engine's number of a table function call. */
 } *duckdb_function_info;
 
 typedef void (*duckdb_scalar_function_t)(duckdb_function_info info,
@@ -2611,6 +2612,16 @@ static inline duckdb_scalar_function duckdb_create_scalar_function(void) {
   return f;
 }
 
+static inline void zd_release_body(struct zd_function_body *body) {
+  if (--body->refs == 0) {
+    if (body->extra && body->destroy) {
+      body->destroy(body->extra);
+    }
+    free(body->aggregate);
+    free(body);
+  }
+}
+
 static inline void duckdb_destroy_scalar_function(duckdb_scalar_function *function) {
   if (!function || !*function) {
     return;
@@ -2624,14 +2635,7 @@ static inline void duckdb_destroy_scalar_function(duckdb_scalar_function *functi
   free(f->name);
   duckdb_destroy_logical_type(&f->varargs);
   duckdb_destroy_logical_type(&f->result);
-  struct zd_function_body *body = f->body;
-  if (--body->refs == 0) {
-    if (body->extra && body->destroy) {
-      body->destroy(body->extra);
-    }
-    free(body->aggregate);
-    free(body);
-  }
+  zd_release_body(f->body);
   free(f);
 }
 
@@ -3448,4 +3452,10 @@ static inline duckdb_state ziran_duckdb_execute_cast(ziran_duckdb_bound_cast bou
 }
 
 #include "results.h"
+/* A ZX image reaches the engine through its provider. */
+#if !__STDC_HOSTED__ && !defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
+#include "engine.h"
+#include "callbacks.h"
+#include "arrow.h"
+#endif
 #endif

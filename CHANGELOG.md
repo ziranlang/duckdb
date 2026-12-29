@@ -1,5 +1,6 @@
 # Unreleased
 
+- Open DuckDB databases from ZX programs on Linux and run queries, prepared statements and streams with every column type.
 - Read materialized DuckDB 1.2.2 queries as chunks or typed cells with column metadata and error details.
 - Run aggregate callbacks across local chunks with grouped state, overloads and cleanup on failure.
 - Define scalar function overloads and run C callbacks on local chunks with error and ownership handling.
