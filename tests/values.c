@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "scalars.h"
+#include "logical_types.h"
 
 static void dates(void) {
   int days[] = {-2000000000, -719529, -719528, -1, 0, 11016, 2000000000};
@@ -95,6 +96,7 @@ int main(void) {
   buffers();
   conversions();
   dictionaries();
+  nested_types();
   CHECK_VALUE(date, duckdb_date, days);
   CHECK_VALUE(time, duckdb_time, micros);
   CHECK_VALUE(timestamp, duckdb_timestamp, micros);

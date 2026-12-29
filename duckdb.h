@@ -251,7 +251,6 @@ static inline void duckdb_validity_set_row_invalid(uint64_t *bits, idx_t row) {
   duckdb_validity_set_row_validity(bits, row, false);
 }
 
-
 typedef enum DUCKDB_TYPE {
   DUCKDB_TYPE_INVALID = 0,
   DUCKDB_TYPE_BOOLEAN = 1,
@@ -317,6 +316,8 @@ typedef struct {
 
 typedef struct _duckdb_logical_type {
   duckdb_type id;
+  struct _duckdb_logical_type **children;
+  idx_t child_count, array_size;
   char *alias;
   const char **names;
   uint32_t count;
@@ -357,6 +358,14 @@ static inline duckdb_logical_type duckdb_create_decimal_type(uint8_t width,
 }
 
 static inline void zd_clear_type(duckdb_logical_type t) {
+  for (idx_t i = 0; i < t->child_count; i++) {
+    zd_clear_type(t->children[i]);
+    free(t->children[i]);
+  }
+  free(t->children);
+  t->children = NULL;
+  t->child_count = 0;
+  t->array_size = 0;
   free(t->alias);
   t->alias = NULL;
   for (uint32_t i = 0; i < t->count; i++) {
@@ -505,6 +514,169 @@ static inline bool zd_dictionary(duckdb_logical_type t, const char **names,
   return true;
 }
 
+/* Nested types own all their children. Child accessors return independent
+ * handles even for a type borrowed from a value. */
+static inline duckdb_logical_type zd_clone_type(duckdb_logical_type source) {
+  if (!source) {
+    return NULL;
+  }
+  duckdb_logical_type t = zd_type(source->id);
+  if (!t) {
+    return NULL;
+  }
+  t->width = source->width;
+  t->scale = source->scale;
+  t->array_size = source->array_size;
+  t->alias = duckdb_logical_type_get_alias(source);
+  if ((source->alias && !t->alias) ||
+      (source->count && !zd_dictionary(t, source->names, source->count))) {
+    goto fail;
+  }
+  if (source->child_count) {
+    t->children = calloc(source->child_count, sizeof(duckdb_logical_type));
+    if (!t->children) {
+      goto fail;
+    }
+    for (idx_t i = 0; i < source->child_count; i++) {
+      t->children[i] = zd_clone_type(source->children[i]);
+      if (!t->children[i]) {
+        goto fail;
+      }
+      t->child_count++;
+    }
+  }
+  return t;
+fail:
+  duckdb_destroy_logical_type(&t);
+  return NULL;
+}
+
+static inline duckdb_logical_type zd_nested(duckdb_type id, duckdb_logical_type *types,
+                                            const char **names, idx_t count,
+                                            idx_t size) {
+  if (!types || count > UINT32_MAX) {
+    return NULL;
+  }
+  struct _duckdb_logical_type view = {0};
+  view.id = id;
+  view.children = types;
+  view.child_count = count;
+  view.array_size = size;
+  if (names) {
+    view.names = names;
+    view.count = count;
+  }
+  return zd_clone_type(&view);
+}
+
+static inline duckdb_logical_type duckdb_create_list_type(duckdb_logical_type child) {
+  return zd_nested(DUCKDB_TYPE_LIST, &child, NULL, 1, 0);
+}
+
+static inline duckdb_logical_type duckdb_create_array_type(duckdb_logical_type child,
+                                                           idx_t size) {
+  if (size >= 100000) {
+    return NULL;
+  }
+  return zd_nested(DUCKDB_TYPE_ARRAY, &child, NULL, 1, size);
+}
+
+static inline duckdb_logical_type
+duckdb_create_struct_type(duckdb_logical_type *types, const char **names, idx_t count) {
+  if (!names) {
+    return NULL;
+  }
+  return zd_nested(DUCKDB_TYPE_STRUCT, types, names, count, 0);
+}
+
+static inline duckdb_logical_type
+duckdb_create_union_type(duckdb_logical_type *types, const char **names, idx_t count) {
+  if (!names || !count || count > 256) {
+    return NULL;
+  }
+  return zd_nested(DUCKDB_TYPE_UNION, types, names, count, 0);
+}
+
+static inline duckdb_logical_type duckdb_create_map_type(duckdb_logical_type key,
+                                                         duckdb_logical_type value) {
+  duckdb_logical_type types[] = {key, value};
+  return zd_nested(DUCKDB_TYPE_MAP, types, NULL, 2, 0);
+}
+
+static inline duckdb_logical_type duckdb_list_type_child_type(duckdb_logical_type t) {
+  if (!t) {
+    return NULL;
+  }
+  if (t->id == DUCKDB_TYPE_MAP) {
+    const char *names[] = {"key", "value"};
+    return duckdb_create_struct_type(t->children, names, 2);
+  }
+  return t->id == DUCKDB_TYPE_LIST ? zd_clone_type(t->children[0]) : NULL;
+}
+
+static inline duckdb_logical_type duckdb_array_type_child_type(duckdb_logical_type t) {
+  return t && t->id == DUCKDB_TYPE_ARRAY ? zd_clone_type(t->children[0]) : NULL;
+}
+
+static inline idx_t duckdb_array_type_array_size(duckdb_logical_type t) {
+  return t && t->id == DUCKDB_TYPE_ARRAY ? t->array_size : 0;
+}
+
+static inline duckdb_logical_type duckdb_map_type_key_type(duckdb_logical_type t) {
+  return t && t->id == DUCKDB_TYPE_MAP ? zd_clone_type(t->children[0]) : NULL;
+}
+
+static inline duckdb_logical_type duckdb_map_type_value_type(duckdb_logical_type t) {
+  return t && t->id == DUCKDB_TYPE_MAP ? zd_clone_type(t->children[1]) : NULL;
+}
+
+static inline idx_t duckdb_union_type_member_count(duckdb_logical_type t) {
+  return t && t->id == DUCKDB_TYPE_UNION ? t->child_count : 0;
+}
+
+static inline duckdb_logical_type duckdb_union_type_member_type(duckdb_logical_type t,
+                                                                idx_t i) {
+  return i < duckdb_union_type_member_count(t) ? zd_clone_type(t->children[i]) : NULL;
+}
+
+static inline char *duckdb_union_type_member_name(duckdb_logical_type t, idx_t i) {
+  return i < duckdb_union_type_member_count(t)
+             ? zd_copy(t->names[i], strlen(t->names[i]))
+             : NULL;
+}
+
+/* The physical STRUCT view of a UNION exposes an unnamed UTINYINT tag. */
+static inline idx_t duckdb_struct_type_child_count(duckdb_logical_type t) {
+  if (!t) {
+    return 0;
+  }
+  if (t->id == DUCKDB_TYPE_UNION) {
+    return t->child_count + 1;
+  }
+  return t->id == DUCKDB_TYPE_STRUCT ? t->child_count : 0;
+}
+
+static inline char *duckdb_struct_type_child_name(duckdb_logical_type t, idx_t i) {
+  if (i >= duckdb_struct_type_child_count(t)) {
+    return NULL;
+  }
+  if (t->id == DUCKDB_TYPE_UNION) {
+    return i ? duckdb_union_type_member_name(t, i - 1) : zd_copy("", 0);
+  }
+  return zd_copy(t->names[i], strlen(t->names[i]));
+}
+
+static inline duckdb_logical_type duckdb_struct_type_child_type(duckdb_logical_type t,
+                                                                idx_t i) {
+  if (i >= duckdb_struct_type_child_count(t)) {
+    return NULL;
+  }
+  if (t->id == DUCKDB_TYPE_UNION) {
+    return i ? duckdb_union_type_member_type(t, i - 1) : zd_type(DUCKDB_TYPE_UTINYINT);
+  }
+  return zd_clone_type(t->children[i]);
+}
+
 static inline duckdb_logical_type duckdb_create_enum_type(const char **names,
                                                           idx_t count) {
   duckdb_logical_type t = zd_type(DUCKDB_TYPE_ENUM);
@@ -524,16 +696,17 @@ static inline duckdb_type duckdb_enum_internal_type(duckdb_logical_type t) {
 }
 
 static inline uint32_t duckdb_enum_dictionary_size(duckdb_logical_type t) {
-  return t ? t->count : 0;
+  return t && t->id == DUCKDB_TYPE_ENUM ? t->count : 0;
 }
 
 static inline char *duckdb_enum_dictionary_value(duckdb_logical_type t, idx_t i) {
-  return t && i < t->count ? zd_copy(t->names[i], strlen(t->names[i])) : NULL;
+  return i < duckdb_enum_dictionary_size(t) ? zd_copy(t->names[i], strlen(t->names[i]))
+                                            : NULL;
 }
 
 static inline duckdb_value duckdb_create_enum_value(duckdb_logical_type t,
                                                     uint64_t index) {
-  if (!t || index >= t->count) {
+  if (index >= duckdb_enum_dictionary_size(t)) {
     return NULL;
   }
   duckdb_value v = zd_new(DUCKDB_TYPE_ENUM);

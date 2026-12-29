@@ -20,7 +20,13 @@ The adapter uses the MIT DuckDB 1.2.2 `src/main/capi/duckdb_value-c.cpp` semanti
 - Destroy separately created types with `duckdb_destroy_logical_type`. Enum values own their dictionary independently. Constructors copy input buffers. Free returned strings, aliases, dictionary labels and the `data` of returned BLOB, BIT and VARINT records with `duckdb_free`, even if the source value has already been destroyed.
 - Use valid input layouts, distinct enum labels, representable decimals and finite civil times. Check infinities first. Validity writes require a writable mask of sufficient size. A missing read mask means all rows are valid.
 
-Conversions cover numeric and decimal reads, decimal integer strings, Boolean and UUID text, escaped blobs, bit strings, VARINT magnitudes, and finite timestamp precision and date/time extraction. Use matching getters outside these conversions. This subset excludes engine-dependent casts, general SQL literal parsing, named time zones, nested types, SQL execution and result sets.
+Conversions cover numeric and decimal reads, decimal integer strings, Boolean and UUID text, escaped blobs, bit strings, VARINT magnitudes, and finite timestamp precision and date/time extraction. Use matching getters outside these conversions. This subset excludes engine-dependent casts, general SQL literal parsing, named time zones, nested value construction, catalog registration, SQL execution and result sets.
+
+## Nested logical types
+
+Build LIST, ARRAY, MAP, STRUCT and UNION descriptors from primitive or nested types. Constructors copy names and child types, including aliases and enum dictionaries. A type borrowed from a value can therefore be used during construction and the value destroyed afterward. Every child or member type returned by an accessor is independently owned. Release it with `duckdb_destroy_logical_type` and free returned names with `duckdb_free`.
+
+As in DuckDB 1.2.2 `logical_types-c.cpp`, the list child of a MAP is a STRUCT with `key` and `value` fields. STRUCT access on a UNION includes an unnamed UTINYINT tag at index zero. UNION member access skips the tag.
 
 The six frontend examples call `dateDays`, `timeMicros`, `timestampDays` (safe integer microseconds), `hugeHigh` (signed upper limb as a number) and `rowValid` (one unsigned 32-bit word). Invalid temporal inputs return NaN. Use the C header for full-width values.
 
