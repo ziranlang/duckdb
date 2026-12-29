@@ -1,3 +1,4 @@
 # Unreleased
 
+- Box scalar values, inspect logical types and convert numeric, text and binary data in C99 and ZX.
 - Convert DuckDB temporal and HUGEINT values and work with SQL nulls in portable C99.

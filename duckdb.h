@@ -1,6 +1,8 @@
 /* DuckDB 1.2.2 client value interface. See LICENSE.duckdb. */
 #ifndef ZIRAN_DUCKDB_H
 #define ZIRAN_DUCKDB_H
+#include <math.h>
+#include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -249,65 +251,1171 @@ static inline void duckdb_validity_set_row_invalid(uint64_t *bits, idx_t row) {
   duckdb_validity_set_row_validity(bits, row, false);
 }
 
-/* Client-owned handles. Keep a type discriminator so a mismatched read cannot
- * reinterpret a small allocation as a larger value. */
+
+typedef enum DUCKDB_TYPE {
+  DUCKDB_TYPE_INVALID = 0,
+  DUCKDB_TYPE_BOOLEAN = 1,
+  DUCKDB_TYPE_TINYINT = 2,
+  DUCKDB_TYPE_SMALLINT = 3,
+  DUCKDB_TYPE_INTEGER = 4,
+  DUCKDB_TYPE_BIGINT = 5,
+  DUCKDB_TYPE_UTINYINT = 6,
+  DUCKDB_TYPE_USMALLINT = 7,
+  DUCKDB_TYPE_UINTEGER = 8,
+  DUCKDB_TYPE_UBIGINT = 9,
+  DUCKDB_TYPE_FLOAT = 10,
+  DUCKDB_TYPE_DOUBLE = 11,
+  DUCKDB_TYPE_TIMESTAMP = 12,
+  DUCKDB_TYPE_DATE = 13,
+  DUCKDB_TYPE_TIME = 14,
+  DUCKDB_TYPE_INTERVAL = 15,
+  DUCKDB_TYPE_HUGEINT = 16,
+  DUCKDB_TYPE_UHUGEINT = 32,
+  DUCKDB_TYPE_VARCHAR = 17,
+  DUCKDB_TYPE_BLOB = 18,
+  DUCKDB_TYPE_DECIMAL = 19,
+  DUCKDB_TYPE_TIMESTAMP_S = 20,
+  DUCKDB_TYPE_TIMESTAMP_MS = 21,
+  DUCKDB_TYPE_TIMESTAMP_NS = 22,
+  DUCKDB_TYPE_ENUM = 23,
+  DUCKDB_TYPE_LIST = 24,
+  DUCKDB_TYPE_STRUCT = 25,
+  DUCKDB_TYPE_MAP = 26,
+  DUCKDB_TYPE_ARRAY = 33,
+  DUCKDB_TYPE_UUID = 27,
+  DUCKDB_TYPE_UNION = 28,
+  DUCKDB_TYPE_BIT = 29,
+  DUCKDB_TYPE_TIME_TZ = 30,
+  DUCKDB_TYPE_TIMESTAMP_TZ = 31,
+  DUCKDB_TYPE_ANY = 34,
+  DUCKDB_TYPE_VARINT = 35,
+  DUCKDB_TYPE_SQLNULL = 36,
+  DUCKDB_TYPE_STRING_LITERAL = 37,
+  DUCKDB_TYPE_INTEGER_LITERAL = 38,
+} duckdb_type;
+
+typedef struct {
+  uint8_t width, scale;
+  duckdb_hugeint value;
+} duckdb_decimal;
+
+typedef struct {
+  void *data;
+  idx_t size;
+} duckdb_blob;
+
+typedef struct {
+  uint8_t *data;
+  idx_t size;
+} duckdb_bit;
+
+typedef struct {
+  uint8_t *data;
+  idx_t size;
+  bool is_negative;
+} duckdb_varint;
+
+typedef struct _duckdb_logical_type {
+  duckdb_type id;
+  char *alias;
+  const char **names;
+  uint32_t count;
+  uint8_t width, scale;
+} *duckdb_logical_type;
+
+static inline duckdb_type duckdb_get_type_id(duckdb_logical_type t) {
+  return t ? t->id : DUCKDB_TYPE_INVALID;
+}
+
+static inline duckdb_logical_type zd_type(duckdb_type id) {
+  duckdb_logical_type t = calloc(1, sizeof(struct _duckdb_logical_type));
+  if (t) {
+    t->id = id;
+  }
+  return t;
+}
+
+static inline duckdb_logical_type duckdb_create_logical_type(duckdb_type id) {
+  if (id == DUCKDB_TYPE_DECIMAL || (id >= DUCKDB_TYPE_ENUM && id <= DUCKDB_TYPE_MAP) ||
+      id == DUCKDB_TYPE_UNION || id == DUCKDB_TYPE_ARRAY) {
+    id = DUCKDB_TYPE_INVALID;
+  }
+  return zd_type(id);
+}
+
+static inline duckdb_logical_type duckdb_create_decimal_type(uint8_t width,
+                                                             uint8_t scale) {
+  if (!width || width > 38 || scale > width) {
+    return NULL;
+  }
+  duckdb_logical_type t = zd_type(DUCKDB_TYPE_DECIMAL);
+  if (t) {
+    t->width = width;
+    t->scale = scale;
+  }
+  return t;
+}
+
+static inline void zd_clear_type(duckdb_logical_type t) {
+  free(t->alias);
+  t->alias = NULL;
+  for (uint32_t i = 0; i < t->count; i++) {
+    free((void *)t->names[i]);
+  }
+  free(t->names);
+  t->names = NULL;
+  t->count = 0;
+}
+
+static inline void duckdb_destroy_logical_type(duckdb_logical_type *t) {
+  if (t && *t) {
+    zd_clear_type(*t);
+    free(*t);
+    *t = NULL;
+  }
+}
+
+static inline uint8_t duckdb_decimal_width(duckdb_logical_type t) {
+  return t ? t->width : 0;
+}
+
+static inline uint8_t duckdb_decimal_scale(duckdb_logical_type t) {
+  return t ? t->scale : 0;
+}
+
+static inline duckdb_type duckdb_decimal_internal_type(duckdb_logical_type t) {
+  int w = duckdb_decimal_width(t);
+  if (!w) {
+    return DUCKDB_TYPE_INVALID;
+  }
+  return w <= 4    ? DUCKDB_TYPE_SMALLINT
+         : w <= 9  ? DUCKDB_TYPE_INTEGER
+         : w <= 18 ? DUCKDB_TYPE_BIGINT
+                   : DUCKDB_TYPE_HUGEINT;
+}
+
+static inline void *duckdb_malloc(size_t n) {
+  return malloc(n);
+}
+
+static inline void duckdb_free(void *p) {
+  free(p);
+}
+
+/* Type handles borrowed from a value track successful in-place casts. */
 typedef struct _duckdb_value {
-  int kind;
+  struct _duckdb_logical_type type;
+  duckdb_varint bytes;
 
   union {
-    duckdb_date date;
-    duckdb_time time;
-    duckdb_time_tz time_tz;
-    duckdb_timestamp timestamp;
-    duckdb_timestamp timestamp_tz;
-    duckdb_timestamp_s timestamp_s;
-    duckdb_timestamp_ms timestamp_ms;
-    duckdb_timestamp_ns timestamp_ns;
-    duckdb_hugeint hugeint;
-    duckdb_uhugeint uhugeint;
+    duckdb_uhugeint bits;
+    double real;
+    duckdb_interval interval;
   } data;
 } *duckdb_value;
 
+static inline duckdb_logical_type duckdb_get_value_type(duckdb_value v) {
+  return v ? &v->type : NULL;
+}
+
+static inline duckdb_value zd_new(duckdb_type id) {
+  duckdb_value v = calloc(1, sizeof(struct _duckdb_value));
+  if (v) {
+    v->type.id = id;
+  }
+  return v;
+}
+
 static inline duckdb_value duckdb_create_null_value(void) {
-  return (duckdb_value)calloc(1, sizeof(struct _duckdb_value));
+  return zd_new(DUCKDB_TYPE_SQLNULL);
 }
 
 static inline bool duckdb_is_null_value(duckdb_value v) {
-  return !v || !v->kind;
+  return !v || v->type.id == DUCKDB_TYPE_SQLNULL;
 }
 
 static inline void duckdb_destroy_value(duckdb_value *v) {
   if (v && *v) {
+    zd_clear_type(&(*v)->type);
+    free((*v)->bytes.data);
     free(*v);
     *v = NULL;
   }
 }
 
-#define ZD_VALUE(create, name, type, tag)                                              \
-  static inline duckdb_value duckdb_create_##create(type input) {                      \
-    duckdb_value v = duckdb_create_null_value();                                       \
-    if (v) {                                                                           \
-      v->kind = tag;                                                                   \
-      v->data.name = input;                                                            \
-    }                                                                                  \
+static inline void zd_cast(duckdb_value v, duckdb_type id) {
+  zd_clear_type(&v->type);
+  free(v->bytes.data);
+  v->bytes.data = NULL;
+  v->bytes.size = 0;
+  v->type.id = id;
+  v->type.width = 0;
+  v->type.scale = 0;
+}
+
+static inline void *zd_copy(const void *p, idx_t n) {
+  if (n >= SIZE_MAX || (!p && n)) {
+    return NULL;
+  }
+  uint8_t *s = malloc(n + 1);
+  if (s) {
+    if (n) {
+      memcpy(s, p, n);
+    }
+    s[n] = 0;
+  }
+  return s;
+}
+
+static inline char *duckdb_logical_type_get_alias(duckdb_logical_type t) {
+  return t && t->alias ? zd_copy(t->alias, strlen(t->alias)) : NULL;
+}
+
+static inline void duckdb_logical_type_set_alias(duckdb_logical_type t,
+                                                 const char *alias) {
+  if (!t || !alias) {
+    return;
+  }
+  char *a = zd_copy(alias, strlen(alias));
+  if (a) {
+    free(t->alias);
+    t->alias = a;
+  }
+}
+
+static inline bool zd_dictionary(duckdb_logical_type t, const char **names,
+                                 idx_t count) {
+  if (count > UINT32_MAX || !names || !count) {
+    return false;
+  }
+  t->names = calloc(count, sizeof(char *));
+  if (!t->names) {
+    return false;
+  }
+  for (idx_t i = 0; i < count; i++) {
+    if (!names[i]) {
+      return false;
+    }
+    t->names[i] = zd_copy(names[i], strlen(names[i]));
+    if (!t->names[i]) {
+      return false;
+    }
+    t->count++;
+  }
+  return true;
+}
+
+static inline duckdb_logical_type duckdb_create_enum_type(const char **names,
+                                                          idx_t count) {
+  duckdb_logical_type t = zd_type(DUCKDB_TYPE_ENUM);
+  if (t && !zd_dictionary(t, names, count)) {
+    duckdb_destroy_logical_type(&t);
+  }
+  return t;
+}
+
+static inline duckdb_type duckdb_enum_internal_type(duckdb_logical_type t) {
+  if (!t || t->id != DUCKDB_TYPE_ENUM) {
+    return DUCKDB_TYPE_INVALID;
+  }
+  return t->count <= UINT8_MAX    ? DUCKDB_TYPE_UTINYINT
+         : t->count <= UINT16_MAX ? DUCKDB_TYPE_USMALLINT
+                                  : DUCKDB_TYPE_UINTEGER;
+}
+
+static inline uint32_t duckdb_enum_dictionary_size(duckdb_logical_type t) {
+  return t ? t->count : 0;
+}
+
+static inline char *duckdb_enum_dictionary_value(duckdb_logical_type t, idx_t i) {
+  return t && i < t->count ? zd_copy(t->names[i], strlen(t->names[i])) : NULL;
+}
+
+static inline duckdb_value duckdb_create_enum_value(duckdb_logical_type t,
+                                                    uint64_t index) {
+  if (!t || index >= t->count) {
+    return NULL;
+  }
+  duckdb_value v = zd_new(DUCKDB_TYPE_ENUM);
+  if (v) {
+    v->data.bits.lower = index;
+    v->type.alias = duckdb_logical_type_get_alias(t);
+    if ((t->alias && !v->type.alias) || !zd_dictionary(&v->type, t->names, t->count)) {
+      duckdb_destroy_value(&v);
+    }
+  }
+  return v;
+}
+
+static inline uint64_t duckdb_get_enum_value(duckdb_value v) {
+  return v && v->type.id == DUCKDB_TYPE_ENUM ? v->data.bits.lower : 0;
+}
+
+static inline duckdb_value zd_bytes(duckdb_type id, const void *p, idx_t n) {
+  duckdb_value v = zd_new(id);
+  if (v) {
+    v->bytes.data = zd_copy(p, n);
+    v->bytes.size = n;
+    if (!v->bytes.data) {
+      duckdb_destroy_value(&v);
+    }
+  }
+  return v;
+}
+
+static inline duckdb_value duckdb_create_varchar_length(const char *s, idx_t n) {
+  return zd_bytes(DUCKDB_TYPE_VARCHAR, s, n);
+}
+
+static inline duckdb_value duckdb_create_varchar(const char *s) {
+  return duckdb_create_varchar_length(s, strlen(s));
+}
+
+static inline duckdb_value duckdb_create_blob(const uint8_t *s, idx_t n) {
+  return zd_bytes(DUCKDB_TYPE_BLOB, s, n);
+}
+
+static inline duckdb_value duckdb_create_bit(duckdb_bit b) {
+  return zd_bytes(DUCKDB_TYPE_BIT, b.data, b.size);
+}
+
+static inline duckdb_value duckdb_create_varint(duckdb_varint b) {
+  duckdb_value v = zd_bytes(DUCKDB_TYPE_VARINT, b.data, b.size);
+  if (v) {
+    v->bytes.is_negative = b.is_negative;
+  }
+  return v;
+}
+
+static inline duckdb_bit duckdb_get_bit(duckdb_value v) {
+  duckdb_bit b = {0};
+  if (v && v->type.id == DUCKDB_TYPE_VARCHAR && v->bytes.size) {
+    idx_t len = v->bytes.size;
+    int pad = (8 - len % 8) % 8;
+    idx_t size = 1 + (len + pad) / 8;
+    uint8_t *p = calloc(size, 1);
+    if (!p) {
+      return b;
+    }
+    p[0] = pad;
+    p[1] = 255 << (8 - pad);
+    for (idx_t i = 0; i < len; i++) {
+      int c = v->bytes.data[i];
+      if (c != '0' && c != '1') {
+        free(p);
+        return b;
+      }
+      idx_t j = i + pad;
+      if (c == '1') {
+        p[1 + j / 8] |= 1 << (7 - j % 8);
+      }
+    }
+    b.size = size;
+    b.data = p;
+    return b;
+  }
+  if (v && v->type.id == DUCKDB_TYPE_BIT) {
+    b.data = zd_copy(v->bytes.data, v->bytes.size);
+    if (b.data) {
+      b.size = v->bytes.size;
+    }
+  }
+  return b;
+}
+
+static inline int zd_hex(int c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  return -1;
+}
+
+static inline duckdb_blob duckdb_get_blob(duckdb_value v) {
+  duckdb_blob b = {0};
+  if (!v || (v->type.id != DUCKDB_TYPE_BLOB && v->type.id != DUCKDB_TYPE_VARCHAR)) {
+    return b;
+  }
+  uint8_t *p = zd_copy(v->bytes.data, v->bytes.size);
+  if (!p) {
+    return b;
+  }
+  idx_t n = 0;
+  for (idx_t i = 0; i < v->bytes.size; i++) {
+    if (v->type.id == DUCKDB_TYPE_VARCHAR && p[i] == '\\') {
+      if (i + 3 >= v->bytes.size || p[i + 1] != 'x' || zd_hex(p[i + 2]) < 0 ||
+          zd_hex(p[i + 3]) < 0) {
+        free(p);
+        return b;
+      }
+      p[n++] = 16 * zd_hex(p[i + 2]) + zd_hex(p[i + 3]);
+      i += 3;
+    } else {
+      p[n++] = p[i];
+    }
+  }
+  b.data = p;
+  b.size = n;
+  return b;
+}
+
+static inline duckdb_value zd_integer(duckdb_type id, uint64_t lo, uint64_t hi) {
+  duckdb_value v = zd_new(id);
+  if (v) {
+    v->data.bits.lower = lo;
+    v->data.bits.upper = hi;
+  }
+  return v;
+}
+
+static inline duckdb_value duckdb_create_hugeint(duckdb_hugeint h) {
+  return zd_integer(DUCKDB_TYPE_HUGEINT, h.lower, h.upper);
+}
+
+static inline duckdb_value duckdb_create_uhugeint(duckdb_uhugeint h) {
+  return zd_integer(DUCKDB_TYPE_UHUGEINT, h.lower, h.upper);
+}
+
+static inline duckdb_value duckdb_create_uuid(duckdb_uhugeint h) {
+  return zd_integer(DUCKDB_TYPE_UUID, h.lower, h.upper);
+}
+
+static inline duckdb_value duckdb_create_decimal(duckdb_decimal d) {
+  if (!d.width || d.width > 38 || d.scale > d.width) {
+    return NULL;
+  }
+  duckdb_value v = zd_integer(DUCKDB_TYPE_DECIMAL, d.value.lower, d.value.upper);
+  if (v) {
+    v->type.width = d.width;
+    v->type.scale = d.scale;
+  }
+  return v;
+}
+
+static inline duckdb_decimal duckdb_get_decimal(duckdb_value v) {
+  duckdb_decimal d = {0};
+  if (v && v->type.id == DUCKDB_TYPE_DECIMAL) {
+    d.width = v->type.width;
+    d.scale = v->type.scale;
+    d.value.lower = v->data.bits.lower;
+    d.value.upper = v->data.bits.upper;
+  }
+  return d;
+}
+
+static inline double zd_power(int scale) {
+  double p = 1;
+  while (scale-- > 0) {
+    p *= 10;
+  }
+  return p;
+}
+
+static inline double duckdb_decimal_to_double(duckdb_decimal d) {
+  return duckdb_hugeint_to_double(d.value) / zd_power(d.scale);
+}
+
+static inline duckdb_decimal duckdb_double_to_decimal(double x, uint8_t width,
+                                                      uint8_t scale) {
+  duckdb_decimal d = {0};
+  if (width && width <= 38 && scale <= width) {
+    double n = round(x * zd_power(scale));
+    if (fabs(n) < zd_power(width)) {
+      d.width = width;
+      d.scale = scale;
+      d.value = duckdb_double_to_hugeint(n);
+    }
+  }
+  return d;
+}
+
+static inline duckdb_uhugeint zd_negate(duckdb_uhugeint x) {
+  x.lower = 0 - x.lower;
+  x.upper = ~x.upper + (x.lower == 0);
+  return x;
+}
+
+/* Long division in base 2^32 keeps every intermediate within uint64_t. */
+static inline int zd_div10(duckdb_uhugeint *x) {
+  uint64_t carry = x->upper % 10;
+  x->upper /= 10;
+  uint64_t mid = (carry << 32) + (x->lower >> 32);
+  uint64_t end = ((mid % 10) << 32) + (uint32_t)x->lower;
+  x->lower = ((mid / 10) << 32) + end / 10;
+  return end % 10;
+}
+
+static inline bool zd_digit(duckdb_uhugeint *x, int digit) {
+  uint64_t lo = (uint64_t)(uint32_t)x->lower * 10 + digit;
+  uint64_t hi = (x->lower >> 32) * 10 + (lo >> 32);
+  if (x->upper > (UINT64_MAX - (hi >> 32)) / 10) {
+    return false;
+  }
+  x->upper = x->upper * 10 + (hi >> 32);
+  x->lower = (hi << 32) + (uint32_t)lo;
+  return true;
+}
+
+static inline bool zd_integral(duckdb_type id) {
+  return (id >= DUCKDB_TYPE_BOOLEAN && id <= DUCKDB_TYPE_UBIGINT) ||
+         id == DUCKDB_TYPE_HUGEINT || id == DUCKDB_TYPE_UHUGEINT ||
+         id == DUCKDB_TYPE_DECIMAL;
+}
+
+static inline bool zd_negative(duckdb_value v) {
+  return v->type.id != DUCKDB_TYPE_UHUGEINT && (v->data.bits.upper >> 63) != 0;
+}
+
+static inline const char *zd_skip(const char *s) {
+  while (*s == ' ' || (*s >= 9 && *s <= 13)) {
+    s++;
+  }
+  return s;
+}
+
+static inline bool zd_real(duckdb_value v, double *out) {
+  if (!v) {
+    return false;
+  }
+  duckdb_type id = v->type.id;
+  if (id == DUCKDB_TYPE_FLOAT || id == DUCKDB_TYPE_DOUBLE) {
+    *out = v->data.real;
+    return true;
+  }
+  if (id == DUCKDB_TYPE_VARCHAR) {
+    const char *s = (const char *)v->bytes.data;
+    char *end;
+    *out = strtod(s, &end);
+    return end != s && zd_skip(end) == s + v->bytes.size;
+  }
+  if (!zd_integral(id)) {
+    return false;
+  }
+  if (id == DUCKDB_TYPE_DECIMAL) {
+    *out = duckdb_decimal_to_double(duckdb_get_decimal(v));
+  } else if (zd_negative(v)) {
+    *out = -duckdb_uhugeint_to_double(zd_negate(v->data.bits));
+  } else {
+    *out = duckdb_uhugeint_to_double(v->data.bits);
+  }
+  return true;
+}
+
+static inline bool zd_magnitude(duckdb_value v, duckdb_uhugeint *x, bool *negative) {
+  duckdb_type id = v->type.id;
+  if (zd_integral(id)) {
+    *negative = zd_negative(v);
+    *x = *negative ? zd_negate(v->data.bits) : v->data.bits;
+    int digit = 0;
+    for (int i = 0; i < v->type.scale; i++) {
+      digit = zd_div10(x);
+    }
+    if (digit >= 5 && ++x->lower == 0) {
+      x->upper++;
+    }
+    return true;
+  }
+  if (id == DUCKDB_TYPE_VARCHAR) {
+    const char *s = (const char *)v->bytes.data, *p = zd_skip(s);
+    *negative = *p == '-';
+    if (*negative || *p == '+') {
+      p++;
+    }
+    const char *start = p;
+    while (*p >= '0' && *p <= '9') {
+      if (!zd_digit(x, *p - '0')) {
+        return false;
+      }
+      p++;
+    }
+    if (p != start && zd_skip(p) == s + v->bytes.size) {
+      return true;
+    }
+  }
+  double d;
+  if (!zd_real(v, &d)) {
+    return false;
+  }
+  *negative = d < 0;
+  d = fabs(d);
+  if (id == DUCKDB_TYPE_VARCHAR) {
+    d = round(d);
+  } else {
+    double f = floor(d);
+    if (d - f > 0.5 || (d - f == 0.5 && fmod(f, 2) != 0)) {
+      f++;
+    }
+    d = f;
+  }
+  if (!(d < 340282366920938463463374607431768211456.0)) {
+    return false;
+  }
+  *x = duckdb_double_to_uhugeint(d);
+  return true;
+}
+
+static inline bool zd_int_cast(duckdb_value v, duckdb_type id, int width, bool sign) {
+  if (!v) {
+    return false;
+  }
+  if (v->type.id == id) {
+    return true;
+  }
+  duckdb_uhugeint x = {0};
+  bool neg = false;
+  if (!zd_magnitude(v, &x, &neg)) {
+    return false;
+  }
+  if (!x.upper && !x.lower) {
+    neg = false;
+  }
+  if (!sign && neg) {
+    return false;
+  }
+  if (width == 128) {
+    if (sign && (x.upper > INT64_MAX) &&
+        (!neg || x.lower || x.upper != (UINT64_C(1) << 63))) {
+      return false;
+    }
+  } else {
+    uint64_t limit = UINT64_MAX >> (64 - width + sign);
+    if (x.upper || x.lower > limit + neg) {
+      return false;
+    }
+  }
+  zd_cast(v, id);
+  v->data.bits = neg ? zd_negate(x) : x;
+  return true;
+}
+
+#define ZD_INT(name, T, tag, width, sign, fail)                                        \
+  static inline duckdb_value duckdb_create_##name(T x) {                               \
+    return zd_integer(DUCKDB_TYPE_##tag, x,                                            \
+                      sign && ((uint64_t)x >> 63) ? UINT64_MAX : 0);                   \
+  }                                                                                    \
+  static inline T duckdb_get_##name(duckdb_value v) {                                  \
+    if (!zd_int_cast(v, DUCKDB_TYPE_##tag, width, sign))                               \
+      return fail;                                                                     \
+    return (T)v->data.bits.lower;                                                      \
+  }
+ZD_INT(int8, int8_t, TINYINT, 8, true, INT8_MIN)
+ZD_INT(int16, int16_t, SMALLINT, 16, true, INT16_MIN)
+ZD_INT(int32, int32_t, INTEGER, 32, true, INT32_MIN)
+ZD_INT(int64, int64_t, BIGINT, 64, true, INT64_MIN)
+ZD_INT(uint8, uint8_t, UTINYINT, 8, false, 0)
+ZD_INT(uint16, uint16_t, USMALLINT, 16, false, 0)
+ZD_INT(uint32, uint32_t, UINTEGER, 32, false, 0)
+ZD_INT(uint64, uint64_t, UBIGINT, 64, false, 0)
+#undef ZD_INT
+
+static inline duckdb_hugeint duckdb_get_hugeint(duckdb_value v) {
+  duckdb_hugeint h = {0, INT64_MIN};
+  if (zd_int_cast(v, DUCKDB_TYPE_HUGEINT, 128, true)) {
+    h.lower = v->data.bits.lower;
+    h.upper = v->data.bits.upper;
+  }
+  return h;
+}
+
+static inline duckdb_uhugeint duckdb_get_uhugeint(duckdb_value v) {
+  duckdb_uhugeint h = {0};
+  if (zd_int_cast(v, DUCKDB_TYPE_UHUGEINT, 128, false)) {
+    h = v->data.bits;
+  }
+  return h;
+}
+
+static inline duckdb_value duckdb_create_bool(bool x) {
+  return zd_integer(DUCKDB_TYPE_BOOLEAN, x, 0);
+}
+
+static inline bool duckdb_get_bool(duckdb_value v) {
+  if (!v) {
+    return false;
+  }
+  bool b;
+  if (v->type.id == DUCKDB_TYPE_VARCHAR) {
+    char s[6] = {0};
+    if (v->bytes.size > 5) {
+      return false;
+    }
+    for (idx_t i = 0; i < v->bytes.size; i++) {
+      int c = v->bytes.data[i];
+      if (!c) {
+        return false;
+      }
+      s[i] = c >= 'A' && c <= 'Z' ? c + 32 : c;
+    }
+    b = !strcmp(s, "true") || !strcmp(s, "1") || !strcmp(s, "t");
+    if (!b && strcmp(s, "false") && strcmp(s, "0") && strcmp(s, "f")) {
+      return false;
+    }
+  } else {
+    double d;
+    if (!zd_real(v, &d)) {
+      return false;
+    }
+    b = d != 0;
+  }
+  zd_cast(v, DUCKDB_TYPE_BOOLEAN);
+  v->data.bits.lower = b;
+  v->data.bits.upper = 0;
+  return b;
+}
+
+#define ZD_REAL(T, tag)                                                                \
+  static inline duckdb_value duckdb_create_##T(T x) {                                  \
+    duckdb_value v = zd_new(DUCKDB_TYPE_##tag);                                        \
+    if (v)                                                                             \
+      v->data.real = x;                                                                \
     return v;                                                                          \
   }                                                                                    \
-  static inline type duckdb_get_##name(duckdb_value v) {                               \
-    type empty = {0};                                                                  \
-    if (!v || v->kind != tag) {                                                        \
-      return empty;                                                                    \
-    }                                                                                  \
-    return v->data.name;                                                               \
+  static inline T duckdb_get_##T(duckdb_value v) {                                     \
+    double d;                                                                          \
+    if (!zd_real(v, &d))                                                               \
+      return NAN;                                                                      \
+    if (sizeof(T) == 4 && isfinite(d) && fabs(d) > 3.4028234663852886e38)              \
+      return NAN;                                                                      \
+    zd_cast(v, DUCKDB_TYPE_##tag);                                                     \
+    v->data.real = (T)d;                                                               \
+    return (T)d;                                                                       \
   }
-ZD_VALUE(date, date, duckdb_date, 1)
-ZD_VALUE(time, time, duckdb_time, 2)
-ZD_VALUE(time_tz_value, time_tz, duckdb_time_tz, 3)
-ZD_VALUE(timestamp, timestamp, duckdb_timestamp, 4)
-ZD_VALUE(timestamp_s, timestamp_s, duckdb_timestamp_s, 5)
-ZD_VALUE(timestamp_ms, timestamp_ms, duckdb_timestamp_ms, 6)
-ZD_VALUE(timestamp_ns, timestamp_ns, duckdb_timestamp_ns, 7)
-ZD_VALUE(timestamp_tz, timestamp_tz, duckdb_timestamp, 8)
-ZD_VALUE(hugeint, hugeint, duckdb_hugeint, 9)
-ZD_VALUE(uhugeint, uhugeint, duckdb_uhugeint, 10)
-#undef ZD_VALUE
+ZD_REAL(float, FLOAT)
+ZD_REAL(double, DOUBLE)
+#undef ZD_REAL
+
+static inline duckdb_uhugeint duckdb_get_uuid(duckdb_value v) {
+  duckdb_uhugeint x = {0};
+  if (v && v->type.id == DUCKDB_TYPE_UUID) {
+    return v->data.bits;
+  }
+  if (v && v->type.id == DUCKDB_TYPE_VARCHAR) {
+    int n = 0;
+    for (idx_t i = 0; i < v->bytes.size; i++) {
+      int c = v->bytes.data[i];
+      if (c == '-') {
+        continue;
+      }
+      int h = zd_hex(c);
+      if (h < 0 || n >= 32) {
+        break;
+      }
+      x.upper = (x.upper << 4) | (x.lower >> 60);
+      x.lower = (x.lower << 4) + h;
+      n++;
+      if (n == 32 && i + 1 == v->bytes.size) {
+        zd_cast(v, DUCKDB_TYPE_UUID);
+        v->data.bits = x;
+        return x;
+      }
+    }
+  }
+  x.lower = x.upper = 0;
+  return x;
+}
+
+static inline int64_t zd_ticks(duckdb_type id) {
+  if (id == DUCKDB_TYPE_TIMESTAMP_S) {
+    return 1;
+  }
+  if (id == DUCKDB_TYPE_TIMESTAMP_MS) {
+    return 1000;
+  }
+  if (id == DUCKDB_TYPE_TIMESTAMP_NS) {
+    return 1000000000;
+  }
+  if (id == DUCKDB_TYPE_TIMESTAMP || id == DUCKDB_TYPE_TIMESTAMP_TZ) {
+    return 1000000;
+  }
+  return 0;
+}
+
+/* Date extraction floors before the epoch. Precision reduction rounds milliseconds
+ * and truncates seconds, as in DuckDB's timestamp casts. */
+static inline bool zd_temporal(duckdb_value v, duckdb_type target) {
+  if (!v) {
+    return false;
+  }
+  duckdb_type id = v->type.id;
+  if (id == target) {
+    return true;
+  }
+  int64_t src = zd_ticks(id), dst = zd_ticks(target), factor = 1;
+  if (!src && id != DUCKDB_TYPE_DATE) {
+    return false;
+  }
+  int64_t x = (int64_t)v->data.bits.lower;
+  if (id == DUCKDB_TYPE_DATE) {
+    if (!dst) {
+      return false;
+    }
+    factor = 86400 * dst;
+  } else if (target == DUCKDB_TYPE_DATE || target == DUCKDB_TYPE_TIME) {
+    int64_t day = src * 86400, rem = x % day;
+    if (target == DUCKDB_TYPE_DATE) {
+      x = x / day - (rem < 0);
+      if (x <= -INT32_MAX || x >= INT32_MAX) {
+        return false;
+      }
+    } else {
+      if (rem < 0) {
+        rem += day;
+      }
+      x = src > 1000000 ? rem / 1000 : rem * (1000000 / src);
+    }
+  } else if (!dst) {
+    return false;
+  } else if (dst >= src) {
+    factor = dst / src;
+  } else {
+    int64_t divisor = src / dst, rem = x % divisor;
+    x /= divisor;
+    if (dst == 1000) {
+      if (rem >= divisor / 2) {
+        x++;
+      }
+      if (rem <= -divisor / 2) {
+        x--;
+      }
+    }
+  }
+  if (x > INT64_MAX / factor || x < INT64_MIN / factor) {
+    return false;
+  }
+  zd_cast(v, target);
+  v->data.bits.lower = x * factor;
+  return true;
+}
+
+#define ZD_TEMP(name, T, field, tag)                                                   \
+  static inline duckdb_value duckdb_create_##name(T x) {                               \
+    return zd_integer(DUCKDB_TYPE_##tag, x.field, 0);                                  \
+  }                                                                                    \
+  static inline T duckdb_get_##name(duckdb_value v) {                                  \
+    T t = {0};                                                                         \
+    if (zd_temporal(v, DUCKDB_TYPE_##tag))                                             \
+      t.field = v->data.bits.lower;                                                    \
+    return t;                                                                          \
+  }
+ZD_TEMP(date, duckdb_date, days, DATE)
+ZD_TEMP(time, duckdb_time, micros, TIME)
+ZD_TEMP(timestamp, duckdb_timestamp, micros, TIMESTAMP)
+ZD_TEMP(timestamp_tz, duckdb_timestamp, micros, TIMESTAMP_TZ)
+ZD_TEMP(timestamp_s, duckdb_timestamp_s, seconds, TIMESTAMP_S)
+ZD_TEMP(timestamp_ms, duckdb_timestamp_ms, millis, TIMESTAMP_MS)
+ZD_TEMP(timestamp_ns, duckdb_timestamp_ns, nanos, TIMESTAMP_NS)
+#undef ZD_TEMP
+
+static inline duckdb_value duckdb_create_time_tz_value(duckdb_time_tz x) {
+  return zd_integer(DUCKDB_TYPE_TIME_TZ, x.bits, 0);
+}
+
+static inline duckdb_time_tz duckdb_get_time_tz(duckdb_value v) {
+  duckdb_time_tz t = {0};
+  if (v && v->type.id == DUCKDB_TYPE_TIME_TZ) {
+    t.bits = v->data.bits.lower;
+  }
+  return t;
+}
+
+static inline duckdb_value duckdb_create_interval(duckdb_interval x) {
+  duckdb_value v = zd_new(DUCKDB_TYPE_INTERVAL);
+  if (v) {
+    v->data.interval = x;
+  }
+  return v;
+}
+
+static inline duckdb_interval duckdb_get_interval(duckdb_value v) {
+  duckdb_interval x = {0};
+  if (v && v->type.id == DUCKDB_TYPE_INTERVAL) {
+    x = v->data.interval;
+  }
+  return x;
+}
+
+/* Expand the binary significand exactly in decimal. A double needs at most
+ * 53 binary digits times 5^1074, which fits in 768 decimal digits. */
+static inline char *zd_real_text(double x, bool single) {
+  if (isnan(x)) {
+    return zd_copy("nan", 3);
+  }
+  if (isinf(x)) {
+    return x < 0 ? zd_copy("-inf", 4) : zd_copy("inf", 3);
+  }
+  if (x == 0) {
+    return signbit(x) ? zd_copy("-0.0", 4) : zd_copy("0.0", 3);
+  }
+  double m = fabs(x);
+  int power = 0;
+  while (m >= 9007199254740992.0) {
+    m /= 2;
+    power++;
+  }
+  while (m != floor(m)) {
+    m *= 2;
+    power--;
+  }
+  uint64_t bits = (uint64_t)m;
+  uint8_t digits[800];
+  int count = 0;
+  while (bits) {
+    digits[count++] = bits % 10;
+    bits /= 10;
+  }
+  int factor = power < 0 ? 5 : 2;
+  for (int i = 0; i < abs(power); i++) {
+    int carry = 0;
+    for (int j = 0; j < count; j++) {
+      int t = digits[j] * factor + carry;
+      digits[j] = t % 10;
+      carry = t / 10;
+    }
+    if (carry) {
+      digits[count++] = carry;
+    }
+  }
+  int exponent = count - 1 + (power < 0 ? power : 0);
+  char text[48];
+  for (int precision = 1; precision <= 17; precision++) {
+    int exp = exponent;
+    int n = 0;
+    char sig[18];
+    for (int i = 0; i < precision; i++) {
+      sig[i] = i < count ? '0' + digits[count - 1 - i] : '0';
+    }
+    int cut = count - precision - 1;
+    if (cut >= 0) {
+      bool up = digits[cut] > 5;
+      if (digits[cut] == 5) {
+        up = (sig[precision - 1] - '0') % 2;
+        for (int k = 0; k < cut; k++) {
+          if (digits[k]) {
+            up = true;
+          }
+        }
+      }
+      if (up) {
+        int k = precision - 1;
+        while (k >= 0 && sig[k] == '9') {
+          sig[k--] = '0';
+        }
+        if (k < 0) {
+          sig[0] = '1';
+          exp++;
+        } else {
+          sig[k]++;
+        }
+      }
+    }
+    if (x < 0) {
+      text[n++] = '-';
+    }
+    if (exp < -4 || exp >= 16) {
+      text[n++] = sig[0];
+      if (precision > 1) {
+        text[n++] = '.';
+      }
+      for (int i = 1; i < precision; i++) {
+        text[n++] = sig[i];
+      }
+      text[n++] = 'e';
+      text[n++] = exp < 0 ? '-' : '+';
+      int e = abs(exp);
+      if (e >= 100) {
+        text[n++] = '0' + e / 100;
+      }
+      text[n++] = '0' + e / 10 % 10;
+      text[n++] = '0' + e % 10;
+    } else {
+      if (exp < 0) {
+        text[n++] = '0';
+      }
+      for (int i = 0; i <= exp; i++) {
+        text[n++] = i < precision ? sig[i] : '0';
+      }
+      text[n++] = '.';
+      if (exp + 1 >= precision) {
+        text[n++] = '0';
+      }
+      for (int i = exp + 1; i < precision; i++) {
+        text[n++] = i < 0 ? '0' : sig[i];
+      }
+    }
+    text[n] = 0;
+    double parsed = strtod(text, NULL);
+    if ((single ? (double)(float)parsed : parsed) == x) {
+      return zd_copy(text, n);
+    }
+  }
+  return NULL;
+}
+
+/* VARINT stores a big-endian magnitude. Accumulate into the destination
+ * radix from the least significant end, without a machine-word size limit. */
+static inline uint8_t *zd_radix(const uint8_t *input, idx_t size, bool decimal,
+                                bool negative, idx_t *length) {
+  if (!size || size > (SIZE_MAX - 2) / 3) {
+    return NULL;
+  }
+  idx_t cap = decimal ? size : size * 3;
+  uint8_t *p = calloc(cap + 2, 1);
+  if (!p) {
+    return NULL;
+  }
+  int from = decimal ? 10 : 256, to = decimal ? 256 : 10;
+  idx_t first = cap;
+  for (idx_t i = 0; i < size; i++) {
+    int carry = input[i] - (decimal ? '0' : 0);
+    if (carry < 0 || carry >= from) {
+      free(p);
+      return NULL;
+    }
+    for (idx_t j = cap; j >= first; j--) {
+      carry += p[j] * from;
+      p[j] = carry % to;
+      carry /= to;
+    }
+    while (carry) {
+      p[--first] = carry % to;
+      carry /= to;
+    }
+  }
+  if (!decimal) {
+    for (idx_t j = first; j <= cap; j++) {
+      p[j] += '0';
+    }
+    if (negative) {
+      p[--first] = '-';
+    }
+  }
+  *length = cap - first + 1;
+  memmove(p, p + first, *length + 1);
+  return p;
+}
+
+static inline char *duckdb_get_varchar(duckdb_value v);
+
+static inline duckdb_varint duckdb_get_varint(duckdb_value v) {
+  duckdb_varint b = {0};
+  if (!v) {
+    return b;
+  }
+  if (v->type.id == DUCKDB_TYPE_VARINT) {
+    b = v->bytes;
+    b.data = zd_copy(b.data, b.size);
+    if (!b.data) {
+      b.size = 0;
+    }
+  } else if (v->type.id == DUCKDB_TYPE_VARCHAR || zd_integral(v->type.id)) {
+    char *s = duckdb_get_varchar(v);
+    if (!s) {
+      return b;
+    }
+    bool sign = s[0] == '-' || s[0] == '+';
+    idx_t len = v->type.id == DUCKDB_TYPE_VARCHAR ? v->bytes.size : strlen(s);
+    b.data = zd_radix((uint8_t *)s + sign, len - sign, true, false, &b.size);
+    b.is_negative = b.data && s[0] == '-' && b.data[0] != 0;
+    free(s);
+  }
+  return b;
+}
+
+static inline char *duckdb_get_varchar(duckdb_value v) {
+  if (!v) {
+    return NULL;
+  }
+  duckdb_type id = v->type.id;
+  if (id == DUCKDB_TYPE_VARINT) {
+    idx_t len;
+    return (char *)zd_radix(v->bytes.data, v->bytes.size, false, v->bytes.is_negative,
+                            &len);
+  }
+  if (id == DUCKDB_TYPE_ENUM) {
+    return duckdb_enum_dictionary_value(&v->type, v->data.bits.lower);
+  }
+  if (id == DUCKDB_TYPE_VARCHAR) {
+    return zd_copy(v->bytes.data, v->bytes.size);
+  }
+  if (id == DUCKDB_TYPE_BOOLEAN) {
+    return v->data.bits.lower ? zd_copy("true", 4) : zd_copy("false", 5);
+  }
+  if (id == DUCKDB_TYPE_FLOAT || id == DUCKDB_TYPE_DOUBLE) {
+    return zd_real_text(v->data.real, id == DUCKDB_TYPE_FLOAT);
+  }
+  if (id == DUCKDB_TYPE_BIT) {
+    uint8_t *p = v->bytes.data;
+    if (v->bytes.size < 2 || p[0] > 7 || v->bytes.size > SIZE_MAX / 8) {
+      return NULL;
+    }
+    idx_t len = (v->bytes.size - 1) * 8 - p[0];
+    char *s = malloc(len + 1);
+    if (!s) {
+      return NULL;
+    }
+    for (idx_t i = 0; i < len; i++) {
+      idx_t j = i + p[0];
+      s[i] = '0' + ((p[1 + j / 8] >> (7 - j % 8)) & 1);
+    }
+    s[len] = 0;
+    return s;
+  }
+  char buf[64];
+  int n = 0;
+  if (zd_integral(id)) {
+    bool neg = zd_negative(v);
+    duckdb_uhugeint x = neg ? zd_negate(v->data.bits) : v->data.bits;
+    int scale = v->type.scale;
+    int pos = 63;
+    do {
+      buf[--pos] = '0' + zd_div10(&x);
+      if (--scale == 0) {
+        buf[--pos] = '.';
+      }
+    } while (x.lower || x.upper || scale >= 0);
+    if (neg) {
+      buf[--pos] = '-';
+    }
+    return zd_copy(buf + pos, 63 - pos);
+  }
+  if (id == DUCKDB_TYPE_UUID) {
+    for (int i = 31; i >= 0; i--) {
+      if (i == 23 || i == 19 || i == 15 || i == 11) {
+        buf[n++] = '-';
+      }
+      uint64_t word = i >= 16 ? v->data.bits.upper : v->data.bits.lower;
+      buf[n++] = "0123456789abcdef"[(word >> (4 * (i % 16))) & 15];
+    }
+    return zd_copy(buf, n);
+  }
+  if (id == DUCKDB_TYPE_BLOB) {
+    if (v->bytes.size > (SIZE_MAX - 1) / 4) {
+      return NULL;
+    }
+    char *s = malloc(4 * v->bytes.size + 1);
+    if (!s) {
+      return NULL;
+    }
+    idx_t j = 0;
+    for (idx_t i = 0; i < v->bytes.size; i++) {
+      int c = v->bytes.data[i];
+      if (c >= 32 && c < 127 && c != '\\' && c != '\'' && c != '"') {
+        s[j++] = c;
+      } else {
+        s[j++] = '\\';
+        s[j++] = 'x';
+        s[j++] = "0123456789ABCDEF"[c >> 4];
+        s[j++] = "0123456789ABCDEF"[c & 15];
+      }
+    }
+    s[j] = 0;
+    return s;
+  }
+  return NULL;
+}
 #endif
