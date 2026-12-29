@@ -1,5 +1,6 @@
 # Unreleased
 
+- Fill and reuse DuckDB data chunks with flat and nested vectors, strings and null masks.
 - Build and inspect nested LIST, ARRAY, MAP, STRUCT and UNION logical types.
 - Box scalar values, inspect logical types and convert numeric, text and binary data in C99 and ZX.
 - Convert DuckDB temporal and HUGEINT values and work with SQL nulls in portable C99.

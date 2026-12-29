@@ -28,6 +28,16 @@ Build LIST, ARRAY, MAP, STRUCT and UNION descriptors from primitive or nested ty
 
 As in DuckDB 1.2.2 `logical_types-c.cpp`, the list child of a MAP is a STRUCT with `key` and `value` fields. STRUCT access on a UNION includes an unnamed UTINYINT tag at index zero. UNION member access skips the tag.
 
+## Data chunks and vectors
+
+Use `duckdb_create_data_chunk` with concrete logical types. The chunk copies the schema and owns its flat vectors, nested children, validity masks and string storage. Destroy the input types independently. `duckdb_vector_get_column_type` returns a separate owned type. Release it with `duckdb_destroy_logical_type`.
+
+Write at most `duckdb_vector_size()` rows per chunk and set the cardinality with `duckdb_data_chunk_set_size`. Initialize each cell or mark it null. Call `duckdb_vector_ensure_validity_writable` before obtaining a mask to modify. A null mask reads as all valid. Use the physical storage width for decimals and enums. String and blob assignments copy bytes. Read `duckdb_string_t` by length because the data may contain embedded zero bytes and has no guaranteed terminator.
+
+LIST and MAP use `duckdb_list_entry` offsets and lengths. Reserve child capacity before filling it and set its used size separately. ARRAY children are flattened in row order. STRUCT and UNION fields have their own vectors. Reacquire data and validity pointers after reserve or reset. Reset clears row counts, null masks and string storage. Write fresh rows before reuse. Destroy the chunk with `duckdb_destroy_data_chunk`.
+
+`tests/chunks.h` calls all 23 chunk, vector and string access APIs against DuckDB 1.2.2, native C99 and ZX. It exercises 2,048 rows and grows a LIST of STRUCTs containing ARRAY and VARCHAR fields to 2,081 elements. This interface builds local flat batches. It does not fetch SQL results or append to an engine.
+
 The six frontend examples call `dateDays`, `timeMicros`, `timestampDays` (safe integer microseconds), `hugeHigh` (signed upper limb as a number) and `rowValid` (one unsigned 32-bit word). Invalid temporal inputs return NaN. Use the C header for full-width values.
 
 From the SDK checkout run `modules/duckdb/tests/reference.sh /absolute/path/to/libduckdb` with the extracted [Linux x86-64 DuckDB 1.2.2 release](https://github.com/duckdb/duckdb/releases/download/v1.2.2/libduckdb-linux-amd64.zip). The test checks the loaded version, executes identical vectors against the reference library, native C99 with undefined-behavior checks and a ZX image, and compares their output.

@@ -235,6 +235,9 @@ static inline bool duckdb_validity_row_is_valid(uint64_t *bits, idx_t row) {
 
 static inline void duckdb_validity_set_row_validity(uint64_t *bits, idx_t row,
                                                     bool valid) {
+  if (!bits) {
+    return;
+  }
   uint64_t mask = (uint64_t)1 << (row % 64);
   if (valid) {
     bits[row / 64] |= mask;
@@ -1590,5 +1593,385 @@ static inline char *duckdb_get_varchar(duckdb_value v) {
     return s;
   }
   return NULL;
+}
+
+/* DuckDB 1.2.2 flat data chunks. Only the chunk owns vector handles. */
+typedef enum duckdb_state { DuckDBSuccess = 0, DuckDBError = 1 } duckdb_state;
+
+typedef struct {
+  uint64_t offset, length;
+} duckdb_list_entry;
+
+typedef struct {
+  union {
+    struct {
+      uint32_t length;
+      char prefix[4];
+      char *ptr;
+    } pointer;
+
+    struct {
+      uint32_t length;
+      char inlined[12];
+    } inlined;
+  } value;
+} duckdb_string_t;
+
+static inline idx_t duckdb_vector_size(void) {
+  return 2048;
+}
+
+static inline uint32_t duckdb_string_t_length(duckdb_string_t s) {
+  return s.value.inlined.length;
+}
+
+static inline bool duckdb_string_is_inlined(duckdb_string_t s) {
+  return duckdb_string_t_length(s) <= 12;
+}
+
+static inline const char *duckdb_string_t_data(duckdb_string_t *s) {
+  return duckdb_string_is_inlined(*s) ? s->value.inlined.inlined : s->value.pointer.ptr;
+}
+
+/* The heap is separate from writable string slots: clients can copy slots
+ * between rows and retain earlier pointers until the chunk is reset. */
+struct zd_string_block {
+  struct zd_string_block *next;
+};
+
+typedef struct _duckdb_vector {
+  duckdb_logical_type type;
+  void *data;
+  uint64_t *validity;
+  struct zd_string_block *strings;
+  struct _duckdb_vector **children;
+  idx_t child_count, capacity, list_size;
+} *duckdb_vector;
+
+typedef struct _duckdb_data_chunk {
+  duckdb_vector *columns;
+  idx_t count, size;
+} *duckdb_data_chunk;
+
+static inline bool zd_string_type(duckdb_type id) {
+  return id == DUCKDB_TYPE_VARCHAR || id == DUCKDB_TYPE_BLOB || id == DUCKDB_TYPE_BIT ||
+         id == DUCKDB_TYPE_VARINT;
+}
+
+static inline bool zd_list_type(duckdb_type id) {
+  return id == DUCKDB_TYPE_LIST || id == DUCKDB_TYPE_MAP;
+}
+
+static inline size_t zd_stride(duckdb_logical_type t) {
+  duckdb_type id = t->id;
+  if (id == DUCKDB_TYPE_ENUM) {
+    id = duckdb_enum_internal_type(t);
+  }
+  if (id == DUCKDB_TYPE_DECIMAL) {
+    id = duckdb_decimal_internal_type(t);
+  }
+  if (zd_string_type(id)) {
+    return sizeof(duckdb_string_t);
+  }
+  if (zd_list_type(id)) {
+    return sizeof(duckdb_list_entry);
+  }
+  switch (id) {
+  case DUCKDB_TYPE_BOOLEAN:
+  case DUCKDB_TYPE_TINYINT:
+  case DUCKDB_TYPE_UTINYINT:
+    return 1;
+  case DUCKDB_TYPE_SMALLINT:
+  case DUCKDB_TYPE_USMALLINT:
+    return 2;
+  case DUCKDB_TYPE_INTEGER:
+  case DUCKDB_TYPE_UINTEGER:
+  case DUCKDB_TYPE_DATE:
+  case DUCKDB_TYPE_FLOAT:
+  case DUCKDB_TYPE_SQLNULL:
+    return 4;
+  case DUCKDB_TYPE_BIGINT:
+  case DUCKDB_TYPE_UBIGINT:
+  case DUCKDB_TYPE_DOUBLE:
+  case DUCKDB_TYPE_TIME:
+  case DUCKDB_TYPE_TIME_TZ:
+  case DUCKDB_TYPE_TIMESTAMP:
+  case DUCKDB_TYPE_TIMESTAMP_S:
+  case DUCKDB_TYPE_TIMESTAMP_MS:
+  case DUCKDB_TYPE_TIMESTAMP_NS:
+  case DUCKDB_TYPE_TIMESTAMP_TZ:
+    return 8;
+  case DUCKDB_TYPE_UUID:
+  case DUCKDB_TYPE_HUGEINT:
+  case DUCKDB_TYPE_UHUGEINT:
+    return sizeof(duckdb_hugeint);
+  case DUCKDB_TYPE_INTERVAL:
+    return sizeof(duckdb_interval);
+  default:
+    return 0;
+  }
+}
+
+static inline void zd_vector_clear(duckdb_vector v, bool destroy) {
+  if (!v) {
+    return;
+  }
+  for (idx_t i = 0; i < v->child_count; i++) {
+    zd_vector_clear(v->children[i], destroy);
+  }
+  while (v->strings) {
+    struct zd_string_block *block = v->strings;
+    v->strings = block->next;
+    free(block);
+  }
+  free(v->validity);
+  v->validity = NULL;
+  v->list_size = 0;
+  if (destroy) {
+    free(v->data);
+    free(v->children);
+    duckdb_destroy_logical_type(&v->type);
+    free(v);
+  }
+}
+
+static inline idx_t zd_mask_words(idx_t rows) {
+  return rows / 64 + (rows % 64 != 0);
+}
+
+/* Struct members share their parent's row count. Array children are flattened,
+ * whereas lists have independent offsets, capacity and cardinality. */
+static inline bool zd_grow(duckdb_vector v, idx_t capacity) {
+  if (capacity <= v->capacity) {
+    return true;
+  }
+  if (capacity > SIZE_MAX) {
+    return false;
+  }
+  duckdb_type id = v->type->id;
+  if (!zd_list_type(id)) {
+    idx_t factor = id == DUCKDB_TYPE_ARRAY ? v->type->array_size : 1;
+    if (!factor || capacity > SIZE_MAX / factor) {
+      return false;
+    }
+    for (idx_t i = 0; i < v->child_count; i++) {
+      if (!zd_grow(v->children[i], capacity * factor)) {
+        return false;
+      }
+    }
+  }
+  size_t width = zd_stride(v->type);
+  if (width) {
+    if (capacity > SIZE_MAX / width) {
+      return false;
+    }
+    void *data = realloc(v->data, capacity * width);
+    if (!data) {
+      return false;
+    }
+    v->data = data;
+  } else if (!v->child_count && id != DUCKDB_TYPE_STRUCT) {
+    return false;
+  }
+  if (v->validity) {
+    idx_t old = zd_mask_words(v->capacity), words = zd_mask_words(capacity);
+    uint64_t *mask = realloc(v->validity, words * sizeof(uint64_t));
+    if (!mask) {
+      return false;
+    }
+    memset(mask + old, 255, (words - old) * sizeof(uint64_t));
+    v->validity = mask;
+  }
+  v->capacity = capacity;
+  return true;
+}
+
+/* Takes ownership of type, including on allocation failure. */
+static inline duckdb_vector zd_vector_new(duckdb_logical_type type, idx_t capacity) {
+  if (!type) {
+    return NULL;
+  }
+  duckdb_vector v = calloc(1, sizeof(struct _duckdb_vector));
+  if (!v) {
+    duckdb_destroy_logical_type(&type);
+    return NULL;
+  }
+  v->type = type;
+  bool list = zd_list_type(type->id), array = type->id == DUCKDB_TYPE_ARRAY;
+  idx_t count = list || array ? 1 : duckdb_struct_type_child_count(type);
+  if (count) {
+    v->children = calloc(count, sizeof(duckdb_vector));
+    if (!v->children) {
+      goto fail;
+    }
+  }
+  for (idx_t i = 0; i < count; i++) {
+    duckdb_logical_type child = list    ? duckdb_list_type_child_type(type)
+                                : array ? duckdb_array_type_child_type(type)
+                                        : duckdb_struct_type_child_type(type, i);
+    v->children[i] = zd_vector_new(child, list ? duckdb_vector_size() : 0);
+    if (!v->children[i]) {
+      goto fail;
+    }
+    v->child_count++;
+  }
+  if (!zd_grow(v, capacity)) {
+    goto fail;
+  }
+  return v;
+fail:
+  zd_vector_clear(v, true);
+  return NULL;
+}
+
+static inline void duckdb_destroy_data_chunk(duckdb_data_chunk *chunk) {
+  if (!chunk || !*chunk) {
+    return;
+  }
+  duckdb_data_chunk c = *chunk;
+  for (idx_t i = 0; i < c->count; i++) {
+    zd_vector_clear(c->columns[i], true);
+  }
+  free(c->columns);
+  free(c);
+  *chunk = NULL;
+}
+
+static inline duckdb_data_chunk duckdb_create_data_chunk(duckdb_logical_type *types,
+                                                         idx_t count) {
+  if (!types || count > SIZE_MAX / sizeof(duckdb_vector)) {
+    return NULL;
+  }
+  duckdb_data_chunk c = calloc(1, sizeof(struct _duckdb_data_chunk));
+  if (!c) {
+    return NULL;
+  }
+  c->columns = calloc(count, sizeof(duckdb_vector));
+  if (!c->columns && count) {
+    free(c);
+    return NULL;
+  }
+  for (idx_t i = 0; i < count; i++) {
+    c->columns[i] = zd_vector_new(zd_clone_type(types[i]), duckdb_vector_size());
+    if (!c->columns[i]) {
+      duckdb_destroy_data_chunk(&c);
+      return NULL;
+    }
+    c->count++;
+  }
+  return c;
+}
+
+static inline void duckdb_data_chunk_reset(duckdb_data_chunk c) {
+  if (c) {
+    for (idx_t i = 0; i < c->count; i++) {
+      zd_vector_clear(c->columns[i], false);
+    }
+    c->size = 0;
+  }
+}
+
+static inline idx_t duckdb_data_chunk_get_column_count(duckdb_data_chunk c) {
+  return c ? c->count : 0;
+}
+
+static inline duckdb_vector duckdb_data_chunk_get_vector(duckdb_data_chunk c,
+                                                         idx_t col) {
+  return c && col < c->count ? c->columns[col] : NULL;
+}
+
+static inline idx_t duckdb_data_chunk_get_size(duckdb_data_chunk c) {
+  return c ? c->size : 0;
+}
+
+static inline void duckdb_data_chunk_set_size(duckdb_data_chunk c, idx_t size) {
+  if (c && size <= duckdb_vector_size()) {
+    c->size = size;
+  }
+}
+
+static inline duckdb_logical_type duckdb_vector_get_column_type(duckdb_vector v) {
+  return v ? zd_clone_type(v->type) : NULL;
+}
+
+static inline void *duckdb_vector_get_data(duckdb_vector v) {
+  return v ? v->data : NULL;
+}
+
+static inline uint64_t *duckdb_vector_get_validity(duckdb_vector v) {
+  return v ? v->validity : NULL;
+}
+
+static inline void duckdb_vector_ensure_validity_writable(duckdb_vector v) {
+  if (v && !v->validity) {
+    size_t bytes = zd_mask_words(v->capacity) * sizeof(uint64_t);
+    v->validity = malloc(bytes);
+    if (v->validity) {
+      memset(v->validity, 255, bytes);
+    }
+  }
+}
+
+static inline void duckdb_vector_assign_string_element_len(duckdb_vector v, idx_t index,
+                                                           const char *s, idx_t len) {
+  if (!v || !zd_string_type(v->type->id) || index >= v->capacity || len > UINT32_MAX ||
+      len > SIZE_MAX - sizeof(struct zd_string_block) || (!s && len)) {
+    return;
+  }
+  duckdb_string_t slot = {0};
+  if (len <= 12) {
+    slot.value.inlined.length = len;
+    if (len) {
+      memcpy(slot.value.inlined.inlined, s, len);
+    }
+  } else {
+    struct zd_string_block *block = malloc(sizeof(struct zd_string_block) + len);
+    if (!block) {
+      return;
+    }
+    block->next = v->strings;
+    v->strings = block;
+    slot.value.pointer.length = len;
+    memcpy(slot.value.pointer.prefix, s, 4);
+    slot.value.pointer.ptr = (char *)(block + 1);
+    memcpy(slot.value.pointer.ptr, s, len);
+  }
+  ((duckdb_string_t *)v->data)[index] = slot;
+}
+
+static inline void duckdb_vector_assign_string_element(duckdb_vector v, idx_t index,
+                                                       const char *s) {
+  if (s) {
+    duckdb_vector_assign_string_element_len(v, index, s, strlen(s));
+  }
+}
+
+static inline duckdb_vector duckdb_list_vector_get_child(duckdb_vector v) {
+  return v && zd_list_type(v->type->id) ? v->children[0] : NULL;
+}
+
+static inline idx_t duckdb_list_vector_get_size(duckdb_vector v) {
+  return v ? v->list_size : 0;
+}
+
+static inline duckdb_state duckdb_list_vector_set_size(duckdb_vector v, idx_t size) {
+  if (!duckdb_list_vector_get_child(v)) {
+    return DuckDBError;
+  }
+  v->list_size = size;
+  return DuckDBSuccess;
+}
+
+static inline duckdb_state duckdb_list_vector_reserve(duckdb_vector v, idx_t capacity) {
+  duckdb_vector child = duckdb_list_vector_get_child(v);
+  return child && zd_grow(child, capacity) ? DuckDBSuccess : DuckDBError;
+}
+
+static inline duckdb_vector duckdb_struct_vector_get_child(duckdb_vector v, idx_t i) {
+  return v && i < duckdb_struct_type_child_count(v->type) ? v->children[i] : NULL;
+}
+
+static inline duckdb_vector duckdb_array_vector_get_child(duckdb_vector v) {
+  return v && v->type->id == DUCKDB_TYPE_ARRAY ? v->children[0] : NULL;
 }
 #endif
