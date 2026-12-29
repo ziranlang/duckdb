@@ -2555,8 +2555,8 @@ static inline duckdb_vector duckdb_array_vector_get_child(duckdb_vector v) {
   return v && v->type->id == DUCKDB_TYPE_ARRAY ? v->children[0] : NULL;
 }
 
-/* Scalar function signatures are copied into overload sets. The executable
- * and its extra data are shared until the last signature is destroyed. */
+/* Scalar and aggregate function signatures are copied into overload sets. The
+ * executable and its extra data are shared until the last signature is destroyed. */
 typedef void (*duckdb_delete_callback_t)(void *data);
 
 typedef struct _duckdb_function_info {
@@ -2568,9 +2568,10 @@ typedef struct _duckdb_function_info {
 typedef void (*duckdb_scalar_function_t)(duckdb_function_info info,
                                          duckdb_data_chunk input, duckdb_vector output);
 
-struct zd_scalar_body {
+struct zd_function_body {
   size_t refs;
   duckdb_scalar_function_t execute;
+  struct zd_aggregate_callbacks *aggregate;
   void *extra;
   duckdb_delete_callback_t destroy;
 };
@@ -2581,7 +2582,7 @@ typedef struct _duckdb_scalar_function {
   idx_t count;
   duckdb_logical_type varargs, result;
   bool special, volatile_function, failed;
-  struct zd_scalar_body *body;
+  struct zd_function_body *body;
 } *duckdb_scalar_function;
 
 typedef struct _duckdb_scalar_function_set {
@@ -2595,7 +2596,7 @@ static inline duckdb_scalar_function duckdb_create_scalar_function(void) {
   if (!f) {
     return NULL;
   }
-  f->body = calloc(1, sizeof(struct zd_scalar_body));
+  f->body = calloc(1, sizeof(struct zd_function_body));
   if (!f->body) {
     free(f);
     return NULL;
@@ -2617,11 +2618,12 @@ static inline void duckdb_destroy_scalar_function(duckdb_scalar_function *functi
   free(f->name);
   duckdb_destroy_logical_type(&f->varargs);
   duckdb_destroy_logical_type(&f->result);
-  struct zd_scalar_body *body = f->body;
+  struct zd_function_body *body = f->body;
   if (--body->refs == 0) {
     if (body->extra && body->destroy) {
       body->destroy(body->extra);
     }
+    free(body->aggregate);
     free(body);
   }
   free(f);
@@ -2843,6 +2845,25 @@ static inline bool zd_accepts_chunk(duckdb_scalar_function f, duckdb_data_chunk 
   return true;
 }
 
+static inline duckdb_scalar_function zd_resolve_overload(duckdb_scalar_function_set set,
+                                                         duckdb_data_chunk input) {
+  duckdb_scalar_function f = NULL;
+  for (idx_t i = 0; i < set->count; i++) {
+    duckdb_scalar_function candidate = set->functions[i];
+    if (!zd_accepts_chunk(candidate, input)) {
+      continue;
+    }
+    if (f) {
+      return NULL;
+    }
+    f = candidate;
+  }
+  if (!f || !f->name || !*f->name || !zd_concrete_type(f->result)) {
+    return NULL;
+  }
+  return f;
+}
+
 /* Module-local flat batch invocation. No SQL binder, implicit argument casts,
  * constant folding or catalog registration. The caller owns the returned chunk
  * and any error message. */
@@ -2860,19 +2881,8 @@ static inline duckdb_state ziran_duckdb_execute_scalar(duckdb_scalar_function_se
   if (!set || !input) {
     return DuckDBError;
   }
-  duckdb_scalar_function f = NULL;
-  for (idx_t i = 0; i < set->count; i++) {
-    duckdb_scalar_function candidate = set->functions[i];
-    if (!zd_accepts_chunk(candidate, input)) {
-      continue;
-    }
-    if (f) {
-      return DuckDBError;
-    }
-    f = candidate;
-  }
-  if (!f || !f->name || !*f->name || !f->body->execute ||
-      !zd_concrete_type(f->result)) {
+  duckdb_scalar_function f = zd_resolve_overload(set, input);
+  if (!f || !f->body->execute) {
     return DuckDBError;
   }
   duckdb_data_chunk result = duckdb_create_data_chunk(&f->result, 1);
@@ -2926,5 +2936,321 @@ static inline duckdb_state ziran_duckdb_execute_scalar(duckdb_scalar_function_se
   }
   *output = result;
   return DuckDBSuccess;
+}
+
+/* Aggregate state pointers address the callback's storage directly. */
+typedef struct _duckdb_aggregate_state {
+  void *internal_ptr;
+} *duckdb_aggregate_state;
+
+typedef idx_t (*duckdb_aggregate_state_size)(duckdb_function_info info);
+typedef void (*duckdb_aggregate_init_t)(duckdb_function_info info,
+                                        duckdb_aggregate_state state);
+typedef void (*duckdb_aggregate_destroy_t)(duckdb_aggregate_state *states, idx_t count);
+typedef void (*duckdb_aggregate_update_t)(duckdb_function_info info,
+                                          duckdb_data_chunk input,
+                                          duckdb_aggregate_state *states);
+typedef void (*duckdb_aggregate_combine_t)(duckdb_function_info info,
+                                           duckdb_aggregate_state *source,
+                                           duckdb_aggregate_state *target, idx_t count);
+typedef void (*duckdb_aggregate_finalize_t)(duckdb_function_info info,
+                                            duckdb_aggregate_state *source,
+                                            duckdb_vector result, idx_t count,
+                                            idx_t offset);
+
+struct zd_aggregate_callbacks {
+  duckdb_aggregate_state_size size;
+  duckdb_aggregate_init_t init;
+  duckdb_aggregate_update_t update;
+  duckdb_aggregate_combine_t combine;
+  duckdb_aggregate_finalize_t finalize;
+  duckdb_aggregate_destroy_t destroy;
+};
+
+/* Keep distinct public handles while reusing the signature, overload snapshot,
+ * and extra-data ownership machinery used by scalar callbacks. */
+typedef struct _duckdb_aggregate_function {
+  duckdb_scalar_function signature;
+} *duckdb_aggregate_function;
+
+typedef struct _duckdb_aggregate_function_set {
+  duckdb_scalar_function_set signatures;
+} *duckdb_aggregate_function_set;
+
+static inline duckdb_aggregate_function duckdb_create_aggregate_function(void) {
+  duckdb_aggregate_function f = calloc(1, sizeof(struct _duckdb_aggregate_function));
+  if (!f) {
+    return NULL;
+  }
+  f->signature = duckdb_create_scalar_function();
+  if (!f->signature) {
+    free(f);
+    return NULL;
+  }
+  f->signature->body->aggregate = calloc(1, sizeof(struct zd_aggregate_callbacks));
+  if (!f->signature->body->aggregate) {
+    duckdb_destroy_scalar_function(&f->signature);
+    free(f);
+    return NULL;
+  }
+  return f;
+}
+
+static inline void duckdb_destroy_aggregate_function(duckdb_aggregate_function *f) {
+  if (f && *f) {
+    duckdb_destroy_scalar_function(&(*f)->signature);
+    free(*f);
+    *f = NULL;
+  }
+}
+
+static inline void duckdb_aggregate_function_set_name(duckdb_aggregate_function f,
+                                                      const char *name) {
+  if (f) {
+    duckdb_scalar_function_set_name(f->signature, name);
+  }
+}
+
+static inline void duckdb_aggregate_function_add_parameter(duckdb_aggregate_function f,
+                                                           duckdb_logical_type type) {
+  if (f) {
+    duckdb_scalar_function_add_parameter(f->signature, type);
+  }
+}
+
+static inline void
+duckdb_aggregate_function_set_return_type(duckdb_aggregate_function f,
+                                          duckdb_logical_type type) {
+  if (f) {
+    duckdb_scalar_function_set_return_type(f->signature, type);
+  }
+}
+
+static inline void
+duckdb_aggregate_function_set_special_handling(duckdb_aggregate_function f) {
+  if (f) {
+    duckdb_scalar_function_set_special_handling(f->signature);
+  }
+}
+
+static inline void duckdb_aggregate_function_set_functions(
+    duckdb_aggregate_function f, duckdb_aggregate_state_size size,
+    duckdb_aggregate_init_t init, duckdb_aggregate_update_t update,
+    duckdb_aggregate_combine_t combine, duckdb_aggregate_finalize_t finalize) {
+  if (!f || !size || !init || !update || !combine || !finalize) {
+    return;
+  }
+  struct zd_aggregate_callbacks *ops = f->signature->body->aggregate;
+  ops->size = size;
+  ops->init = init;
+  ops->update = update;
+  ops->combine = combine;
+  ops->finalize = finalize;
+}
+
+static inline void
+duckdb_aggregate_function_set_destructor(duckdb_aggregate_function f,
+                                         duckdb_aggregate_destroy_t destroy) {
+  if (f && destroy) {
+    f->signature->body->aggregate->destroy = destroy;
+  }
+}
+
+static inline void
+duckdb_aggregate_function_set_extra_info(duckdb_aggregate_function f, void *extra,
+                                         duckdb_delete_callback_t destroy) {
+  if (f) {
+    duckdb_scalar_function_set_extra_info(f->signature, extra, destroy);
+  }
+}
+
+static inline void *
+duckdb_aggregate_function_get_extra_info(duckdb_function_info info) {
+  return info ? info->extra : NULL;
+}
+
+static inline void duckdb_aggregate_function_set_error(duckdb_function_info info,
+                                                       const char *error) {
+  duckdb_scalar_function_set_error(info, error);
+}
+
+static inline duckdb_aggregate_function_set
+duckdb_create_aggregate_function_set(const char *name) {
+  duckdb_aggregate_function_set set =
+      calloc(1, sizeof(struct _duckdb_aggregate_function_set));
+  if (!set) {
+    return NULL;
+  }
+  set->signatures = duckdb_create_scalar_function_set(name);
+  if (!set->signatures) {
+    free(set);
+    return NULL;
+  }
+  return set;
+}
+
+static inline void
+duckdb_destroy_aggregate_function_set(duckdb_aggregate_function_set *set) {
+  if (set && *set) {
+    duckdb_destroy_scalar_function_set(&(*set)->signatures);
+    free(*set);
+    *set = NULL;
+  }
+}
+
+static inline duckdb_state
+duckdb_add_aggregate_function_to_set(duckdb_aggregate_function_set set,
+                                     duckdb_aggregate_function f) {
+  if (!set || !f) {
+    return DuckDBError;
+  }
+  return duckdb_add_scalar_function_to_set(set->signatures, f->signature);
+}
+
+/* Each bank owns the state buffers. The optional destroy callback releases
+ * resources within initialized states, never the buffers themselves. */
+static inline void zd_release_states(struct zd_aggregate_callbacks *ops,
+                                     duckdb_aggregate_state *states, idx_t count) {
+  if (!states) {
+    return;
+  }
+  if (ops->destroy && count) {
+    ops->destroy(states, count);
+  }
+  for (idx_t i = 0; i < count; i++) {
+    free(states[i]);
+  }
+  free(states);
+}
+
+static inline duckdb_aggregate_state *zd_init_states(struct zd_aggregate_callbacks *ops,
+                                                     duckdb_function_info info,
+                                                     idx_t bytes, idx_t count) {
+  duckdb_aggregate_state *states = calloc(count, sizeof(duckdb_aggregate_state));
+  if (!states) {
+    return NULL;
+  }
+  for (idx_t i = 0; i < count; i++) {
+    states[i] = calloc(1, bytes);
+    if (!states[i]) {
+      zd_release_states(ops, states, i);
+      return NULL;
+    }
+    ops->init(info, states[i]);
+    if (info->failed) {
+      zd_release_states(ops, states, i + 1);
+      return NULL;
+    }
+  }
+  return states;
+}
+
+/* Reduce flat chunks into one output row per dense group ID. NULL group IDs
+ * select one global group. Each nonempty chunk produces partial states, which
+ * are combined into the final states before the next chunk is processed. */
+static inline duckdb_state
+ziran_duckdb_execute_aggregate(duckdb_aggregate_function_set set,
+                               duckdb_data_chunk *chunks, idx_t chunk_count,
+                               const idx_t *const *group_ids, idx_t group_count,
+                               duckdb_data_chunk *output, char **error) {
+  if (error) {
+    *error = NULL;
+  }
+  if (!output) {
+    return DuckDBError;
+  }
+  *output = NULL;
+  if (!set || !chunks || !chunk_count || !chunks[0] || !group_count ||
+      group_count > duckdb_vector_size() || (!group_ids && group_count != 1)) {
+    return DuckDBError;
+  }
+  duckdb_scalar_function f = zd_resolve_overload(set->signatures, chunks[0]);
+  if (!f) {
+    return DuckDBError;
+  }
+  struct zd_aggregate_callbacks *ops = f->body->aggregate;
+  if (!ops || !ops->size || !ops->init || !ops->update || !ops->combine ||
+      !ops->finalize) {
+    return DuckDBError;
+  }
+  idx_t max_rows = 0;
+  for (idx_t i = 0; i < chunk_count; i++) {
+    duckdb_data_chunk c = chunks[i];
+    if (!c || !zd_accepts_chunk(f, c)) {
+      return DuckDBError;
+    }
+    if (c->size > max_rows) {
+      max_rows = c->size;
+    }
+    if (group_ids && c->size) {
+      if (!group_ids[i]) {
+        return DuckDBError;
+      }
+      for (idx_t j = 0; j < c->size; j++) {
+        if (group_ids[i][j] >= group_count) {
+          return DuckDBError;
+        }
+      }
+    }
+  }
+  struct _duckdb_function_info info = {0};
+  info.extra = f->body->extra;
+  duckdb_data_chunk result = NULL;
+  duckdb_aggregate_state *totals = NULL, *rows = NULL;
+  idx_t bytes = ops->size(&info);
+  if (!bytes || bytes > SIZE_MAX || info.failed) {
+    goto done;
+  }
+  totals = zd_init_states(ops, &info, bytes, group_count);
+  if (!totals) {
+    goto done;
+  }
+  if (max_rows) {
+    rows = calloc(max_rows, sizeof(duckdb_aggregate_state));
+    if (!rows) {
+      goto done;
+    }
+  }
+  for (idx_t i = 0; i < chunk_count; i++) {
+    duckdb_data_chunk c = chunks[i];
+    if (!c->size) {
+      continue;
+    }
+    duckdb_aggregate_state *partial = zd_init_states(ops, &info, bytes, group_count);
+    if (!partial) {
+      goto done;
+    }
+    for (idx_t j = 0; j < c->size; j++) {
+      rows[j] = partial[group_ids ? group_ids[i][j] : 0];
+    }
+    ops->update(&info, c, rows);
+    if (!info.failed) {
+      ops->combine(&info, partial, totals, group_count);
+    }
+    zd_release_states(ops, partial, group_count);
+    if (info.failed) {
+      goto done;
+    }
+  }
+  result = duckdb_create_data_chunk(&f->result, 1);
+  if (!result) {
+    goto done;
+  }
+  result->size = group_count;
+  ops->finalize(&info, totals, result->columns[0], group_count, 0);
+  if (!info.failed) {
+    *output = result;
+    result = NULL;
+  }
+done:
+  zd_release_states(ops, totals, group_count);
+  free(rows);
+  duckdb_destroy_data_chunk(&result);
+  if (error) {
+    *error = info.error;
+  } else {
+    free(info.error);
+  }
+  return *output ? DuckDBSuccess : DuckDBError;
 }
 #endif

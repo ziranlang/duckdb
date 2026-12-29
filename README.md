@@ -58,6 +58,16 @@ The module-specific `ziran_duckdb_execute_scalar(set, input, &output, &error)` i
 
 Callbacks set output validity for flat input, including rows with null arguments. An explicit SQLNULL column suppresses execution unless special handling is enabled. Volatile zero-argument functions retain individual row results. Local execution has no SQL catalog or optimizer. In `tests/values.c` only the reference build registers the same callbacks in an in-memory DuckDB database and executes SQL to check the portable results.
 
+## Aggregate callbacks
+
+Use `duckdb_create_aggregate_function` to declare a name, parameter types and return type. Supply size, initialization, update, combine and finalize callbacks together with `duckdb_aggregate_function_set_functions`. An overload set copies the signature and shares the callback data. Destroy the original descriptor after adding it. The extra-data destructor runs once when the last owner releases it.
+
+`ziran_duckdb_execute_aggregate(set, chunks, chunk_count, group_ids, group_count, &output, &error)` reduces one or more local chunks. Supply one group ID array per chunk, with one zero-based ID per row. For a global aggregate pass `NULL` and `1`. Use a typed zero-row chunk for empty input. The executor requires a unique matching overload and returns one column with one row per group in ID order, up to `duckdb_vector_size()` groups. It does not perform SQL binding, implicit casts or registration.
+
+State pointers address the storage requested by the size callback. Update receives one pointer per row, so repeated group IDs share state. Each nonempty chunk produces partial states that combine into the final states. Check vector validity in update and set output validity in finalize. As in DuckDB 1.2.2 `aggregate_function-c.cpp`, flat updates receive nullable input. Special handling is signature metadata for the SQL planner.
+
+Use `duckdb_aggregate_function_set_destructor` to release resources inside states. The executor frees the buffers, including on callback failure. An initializer reporting an error must leave its state safe to destroy. The caller retains the input chunks, destroys the output with `duckdb_destroy_data_chunk` and frees any copied callback error with `duckdb_free`. `tests/values.c` compares the same C callbacks with grouped and global queries in the reference library.
+
 ## Examples and verification
 
 The six frontend examples call `dateDays`, `timeMicros`, `timestampDays` (safe integer microseconds), `hugeHigh` (signed upper limb as a number) and `rowValid` (one unsigned 32-bit word). Invalid temporal inputs return NaN. Use the C header for full-width values.

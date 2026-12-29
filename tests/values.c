@@ -456,6 +456,268 @@ static void scalar_nulls(void) {
   }
 }
 
+/* Compare the same aggregate callbacks on DuckDB's grouped SQL execution and
+ * on two independent batches of portable vectors. */
+struct total_context {
+  int initialized, destroyed, combined, released, fail_phase;
+  bool wide;
+};
+
+struct total_state {
+  struct total_context *context;
+  int64_t *sum;
+};
+
+static idx_t total_size(duckdb_function_info info) {
+  assert(duckdb_aggregate_function_get_extra_info(info));
+  return sizeof(struct total_state);
+}
+
+static void total_init(duckdb_function_info info, duckdb_aggregate_state state) {
+  struct total_state *s = (struct total_state *)state;
+  s->context = duckdb_aggregate_function_get_extra_info(info);
+  s->context->initialized++;
+  s->sum = duckdb_malloc(sizeof(int64_t));
+  assert(s->sum);
+  *s->sum = 0;
+  if (s->context->fail_phase == 1) {
+    duckdb_aggregate_function_set_error(info, "init");
+  }
+}
+
+static void total_update(duckdb_function_info info, duckdb_data_chunk input,
+                         duckdb_aggregate_state *states) {
+  struct total_context *ctx = duckdb_aggregate_function_get_extra_info(info);
+  duckdb_vector v = duckdb_data_chunk_get_vector(input, 0);
+  void *data = duckdb_vector_get_data(v);
+  for (idx_t i = 0; i < duckdb_data_chunk_get_size(input); i++) {
+    struct total_state *s = (struct total_state *)states[i];
+    assert(s->context == ctx);
+    if (!duckdb_validity_row_is_valid(duckdb_vector_get_validity(v), i)) {
+      *s->sum += 10;
+      continue;
+    }
+    int64_t n = ctx->wide ? ((int64_t *)data)[i] : ((int32_t *)data)[i];
+    if (n < 0) {
+      char msg[] = "negative aggregate input";
+      duckdb_aggregate_function_set_error(info, msg);
+      msg[0] = 'X';
+      return;
+    }
+    *s->sum += n;
+  }
+}
+
+static void total_combine(duckdb_function_info info, duckdb_aggregate_state *source,
+                          duckdb_aggregate_state *target, idx_t count) {
+  struct total_context *ctx = duckdb_aggregate_function_get_extra_info(info);
+  ctx->combined++;
+  if (ctx->fail_phase == 2) {
+    duckdb_aggregate_function_set_error(info, "combine");
+    return;
+  }
+  for (idx_t i = 0; i < count; i++) {
+    struct total_state *src = (struct total_state *)source[i],
+                       *dst = (struct total_state *)target[i];
+    *dst->sum += *src->sum;
+  }
+}
+
+static void total_finalize(duckdb_function_info info, duckdb_aggregate_state *states,
+                           duckdb_vector result, idx_t count, idx_t offset) {
+  struct total_context *ctx = duckdb_aggregate_function_get_extra_info(info);
+  if (ctx->fail_phase == 3) {
+    duckdb_aggregate_function_set_error(info, "finalize");
+    return;
+  }
+  int64_t *data = duckdb_vector_get_data(result);
+  for (idx_t i = 0; i < count; i++) {
+    struct total_state *s = (struct total_state *)states[i];
+    data[offset + i] = *s->sum * (ctx->wide ? 2 : 1);
+  }
+}
+
+static void total_destroy(duckdb_aggregate_state *states, idx_t count) {
+  for (idx_t i = 0; i < count; i++) {
+    struct total_state *s = (struct total_state *)states[i];
+    s->context->destroyed++;
+    duckdb_free(s->sum);
+  }
+}
+
+static void total_release(void *data) {
+  struct total_context *ctx = data;
+  ctx->released++;
+}
+
+static void aggregate_functions(void) {
+  struct total_context contexts[2] = {{0}, {0}};
+  assert(!duckdb_create_aggregate_function_set(""));
+  duckdb_aggregate_function_set set =
+      duckdb_create_aggregate_function_set("batch_total");
+  assert(set);
+  for (int i = 0; i < 2; i++) {
+    contexts[i].wide = i != 0;
+    duckdb_aggregate_function f = duckdb_create_aggregate_function();
+    assert(f);
+    duckdb_logical_type arg = duckdb_create_logical_type(i ? DUCKDB_TYPE_BIGINT
+                                                           : DUCKDB_TYPE_INTEGER),
+                        ret = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+    duckdb_aggregate_function_set_name(f, "batch_total");
+    duckdb_aggregate_function_add_parameter(f, arg);
+    duckdb_aggregate_function_set_return_type(f, ret);
+    duckdb_destroy_logical_type(&arg);
+    duckdb_destroy_logical_type(&ret);
+    duckdb_aggregate_function_set_functions(f, total_size, total_init, total_update,
+                                            total_combine, total_finalize);
+    duckdb_aggregate_function_set_destructor(f, total_destroy);
+    duckdb_aggregate_function_set_extra_info(f, &contexts[i], total_release);
+    if (!i) {
+      duckdb_aggregate_function_set_special_handling(f);
+    }
+    assert(duckdb_add_aggregate_function_to_set(NULL, f) == DuckDBError);
+    assert(duckdb_add_aggregate_function_to_set(set, f) == DuckDBSuccess);
+    duckdb_destroy_aggregate_function(&f);
+    assert(!f && !contexts[i].released);
+  }
+  duckdb_data_chunk result = NULL;
+#ifdef REFERENCE
+  duckdb_database db = NULL;
+  duckdb_connection con = NULL;
+  duckdb_result query;
+  assert(duckdb_open(NULL, &db) == DuckDBSuccess);
+  assert(duckdb_connect(db, &con) == DuckDBSuccess);
+  assert(duckdb_query(con, "SET threads=1", NULL) == DuckDBSuccess);
+  assert(duckdb_register_aggregate_function_set(con, set) == DuckDBSuccess);
+  duckdb_destroy_aggregate_function_set(&set);
+  assert(duckdb_query(con,
+                      "SELECT batch_total(n) FROM (VALUES "
+                      "(0,3),(1,NULL),(0,5),(1,7),(0,2)) t(g,n) GROUP BY g ORDER BY g",
+                      &query) == DuckDBSuccess);
+  result = duckdb_result_get_chunk(query, 0);
+#else
+  duckdb_logical_type type = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
+  duckdb_data_chunk chunks[] = {duckdb_create_data_chunk(&type, 1),
+                                duckdb_create_data_chunk(&type, 1)};
+  duckdb_destroy_logical_type(&type);
+  duckdb_data_chunk_set_size(chunks[0], 3);
+  duckdb_data_chunk_set_size(chunks[1], 2);
+  duckdb_vector v = duckdb_data_chunk_get_vector(chunks[0], 0);
+  int32_t *a = duckdb_vector_get_data(v);
+  a[0] = 3;
+  a[2] = 5;
+  duckdb_vector_ensure_validity_writable(v);
+  duckdb_validity_set_row_invalid(duckdb_vector_get_validity(v), 1);
+  int32_t *b = duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunks[1], 0));
+  b[0] = 7;
+  b[1] = 2;
+  idx_t ids0[] = {0, 1, 0}, ids1[] = {1, 0};
+  const idx_t *groups[] = {ids0, ids1};
+  char *error = NULL;
+  assert(ziran_duckdb_execute_aggregate(set, chunks, 2, groups, 2, &result, &error) ==
+         DuckDBSuccess);
+  assert(!error && contexts[0].combined == 2);
+#endif
+  assert(duckdb_data_chunk_get_size(result) == 2);
+  int64_t *values = duckdb_vector_get_data(duckdb_data_chunk_get_vector(result, 0));
+  printf("aggregate %lld %lld\n", (long long)values[0], (long long)values[1]);
+  assert(values[0] == 10 && values[1] == 17);
+  duckdb_destroy_data_chunk(&result);
+#ifdef REFERENCE
+  duckdb_destroy_result(&query);
+  assert(duckdb_query(con, "SELECT batch_total(-1::INTEGER)", &query) == DuckDBError);
+  assert(strstr(duckdb_result_error(&query), "negative aggregate input"));
+  duckdb_destroy_result(&query);
+  assert(duckdb_query(
+             con, "SELECT batch_total(n) FROM (VALUES (5::BIGINT),(16::BIGINT)) t(n)",
+             &query) == DuckDBSuccess);
+  result = duckdb_result_get_chunk(query, 0);
+#else
+  const char *failures[] = {"init", "combine", "finalize"};
+  for (int phase = 1; phase <= 3; phase++) {
+    contexts[0].fail_phase = phase;
+    assert(ziran_duckdb_execute_aggregate(set, chunks, 2, groups, 2, &result, &error) ==
+           DuckDBError);
+    assert(!result && error && !strcmp(error, failures[phase - 1]));
+    assert(contexts[0].initialized == contexts[0].destroyed);
+    duckdb_free(error);
+  }
+  contexts[0].fail_phase = 0;
+  ids1[0] = 2;
+  assert(ziran_duckdb_execute_aggregate(set, chunks, 2, groups, 2, &result, &error) ==
+             DuckDBError &&
+         !result);
+  ids1[0] = 1;
+  b[0] = -1;
+  assert(ziran_duckdb_execute_aggregate(set, chunks, 2, groups, 2, &result, &error) ==
+         DuckDBError);
+  assert(!result && error && !strcmp(error, "negative aggregate input"));
+  duckdb_free(error);
+  duckdb_destroy_data_chunk(&chunks[0]);
+  duckdb_destroy_data_chunk(&chunks[1]);
+  type = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+  chunks[0] = duckdb_create_data_chunk(&type, 1);
+  duckdb_destroy_logical_type(&type);
+  duckdb_data_chunk_set_size(chunks[0], 2);
+  int64_t *wide = duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunks[0], 0));
+  wide[0] = 5;
+  wide[1] = 16;
+  assert(ziran_duckdb_execute_aggregate(set, chunks, 1, NULL, 1, &result, &error) ==
+             DuckDBSuccess &&
+         !error);
+#endif
+  values = duckdb_vector_get_data(duckdb_data_chunk_get_vector(result, 0));
+  assert(values[0] == 42);
+  printf("aggregate overload %lld\n", (long long)values[0]);
+  duckdb_destroy_data_chunk(&result);
+#ifdef REFERENCE
+  duckdb_destroy_result(&query);
+  assert(duckdb_query(
+             con, "SELECT batch_total(n) FROM (SELECT 1::BIGINT AS n WHERE FALSE) t",
+             &query) == DuckDBSuccess);
+  result = duckdb_result_get_chunk(query, 0);
+#else
+  duckdb_data_chunk_reset(chunks[0]);
+  assert(ziran_duckdb_execute_aggregate(set, chunks, 1, NULL, 1, &result, &error) ==
+         DuckDBSuccess);
+#endif
+  duckdb_vector empty = duckdb_data_chunk_get_vector(result, 0);
+  printf("aggregate empty %d\n",
+         duckdb_validity_row_is_valid(duckdb_vector_get_validity(empty), 0));
+  duckdb_destroy_data_chunk(&result);
+#ifdef REFERENCE
+  duckdb_destroy_result(&query);
+  assert(duckdb_query(
+             con, "SELECT batch_total(n) FROM (VALUES (NULL::BIGINT),(2::BIGINT)) t(n)",
+             &query) == DuckDBSuccess);
+  result = duckdb_result_get_chunk(query, 0);
+#else
+  duckdb_data_chunk_set_size(chunks[0], 2);
+  duckdb_vector nullable = duckdb_data_chunk_get_vector(chunks[0], 0);
+  duckdb_vector_ensure_validity_writable(nullable);
+  duckdb_validity_set_row_invalid(duckdb_vector_get_validity(nullable), 0);
+  wide = duckdb_vector_get_data(nullable);
+  wide[1] = 2;
+  assert(ziran_duckdb_execute_aggregate(set, chunks, 1, NULL, 1, &result, &error) ==
+         DuckDBSuccess);
+  duckdb_destroy_data_chunk(&chunks[0]);
+  duckdb_destroy_aggregate_function_set(&set);
+#endif
+  values = duckdb_vector_get_data(duckdb_data_chunk_get_vector(result, 0));
+  printf("aggregate nullable %lld\n", (long long)values[0]);
+  duckdb_destroy_data_chunk(&result);
+#ifdef REFERENCE
+  duckdb_destroy_result(&query);
+  duckdb_disconnect(&con);
+  duckdb_close(&db);
+#endif
+  assert(!set);
+  for (int i = 0; i < 2; i++) {
+    assert(contexts[i].released == 1 && contexts[i].initialized > 0 &&
+           contexts[i].initialized == contexts[i].destroyed);
+  }
+}
+
 int main(void) {
 #ifdef REFERENCE
   assert(strcmp(duckdb_library_version(), "v1.2.2") == 0);
@@ -475,6 +737,7 @@ int main(void) {
   maps_and_unions();
   scalar_functions();
   scalar_nulls();
+  aggregate_functions();
   CHECK_VALUE(date, duckdb_date, days);
   CHECK_VALUE(time, duckdb_time, micros);
   CHECK_VALUE(timestamp, duckdb_timestamp, micros);

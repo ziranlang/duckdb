@@ -1,5 +1,6 @@
 # Unreleased
 
+- Run aggregate callbacks across local chunks with grouped state, overloads and cleanup on failure.
 - Define scalar function overloads and run C callbacks on local chunks with error and ownership handling.
 - Cast typed collections to MAP and UNION values and read independently owned map keys and values.
 - Construct boxed LIST, ARRAY and STRUCT values and extract independent children with typed SQL nulls.
