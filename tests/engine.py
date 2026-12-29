@@ -8,7 +8,7 @@ import tempfile
 MODULE = Path(__file__).resolve().parents[1]
 SDK = MODULE.parents[1]
 HOME = Path(os.environ.get('DUCKDB_HOME', MODULE / 'build/linux'))
-PROGRAMS = ['database']
+PROGRAMS = ['database', 'append', 'callbacks', 'tables', 'arrow']
 
 
 def environment(directory):

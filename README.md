@@ -26,12 +26,17 @@ The provider in `engine.c` calls the library. Values, types, vectors and chunks 
 | Part | Functions | Test |
 | --- | --- | --- |
 | Databases, configuration, results of every column type, statements, pending and streamed queries | `duckdb_open…`, `duckdb_query`, `duckdb_prepare…`, `duckdb_bind_…`, `duckdb_pending_…` | `tests/database.c` |
+| Appenders, table descriptions, named types and query profiles | `duckdb_append…`, `duckdb_table_description_…`, `duckdb_register_logical_type`, `duckdb_profiling_info_…` | `tests/append.c` |
+| Scalar functions, aggregates and casts in C | `duckdb_register_…_function`, `duckdb_register_…_function_set` | `tests/callbacks.c` |
+| Table functions, replacement scans and tasks | `duckdb_table_function_…`, `duckdb_bind_…`, `duckdb_init_…`, `duckdb_replacement_scan_…`, `duckdb_execute_tasks…` | `tests/tables.c` |
+| Arrow results and views of a program's Arrow data | `duckdb_query_arrow…`, `duckdb_arrow_scan`, `duckdb_arrow_array_scan` | `tests/arrow.c` |
 
 Differences from a native program:
 
 - DuckDB calls back only on the program's thread. Registering a function, cast, table function or Arrow stream sets `threads = 1` for the database.
 - A MAP or UNION value cannot be bound, appended or passed as a parameter, because the 1.2.2 C interface has no constructor for it.
 - A profiling node is a path from the root. After another query it describes that query's plan.
+- A view of an Arrow stream gives the right rows for every query. In a native program DuckDB 1.2.2 ignores filters on such a view and can crash when a query reads only some columns. The provider reads the whole stream through a second view named `ziran_arrow_1`, `ziran_arrow_2` and so on.
 - `duckdb_result_arrow_array` needs DuckDB's default Arrow settings.
 
 `python3 -B tests/engine.py` runs each program natively and from a saved image and compares the text.

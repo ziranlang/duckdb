@@ -30,6 +30,7 @@ typedef struct ArrowArray Array;
  * because views refer to it. */
 struct ArrowProxy {
   struct ArrowArrayStream stream;
+  int number;
   EngineCall *call;
   Schema **schemas;
   size_t count;
@@ -572,6 +573,11 @@ static void array_release(Array *a) {
   a->release = NULL;
 }
 
+/* DuckDB asks that a column is not released, and releases only the whole array. */
+static void array_keep(Array *a) {
+  a->release = NULL;
+}
+
 static void stream_keep(struct ArrowArrayStream *stream) {
   stream->release = NULL;
 }
@@ -640,7 +646,38 @@ static void op_arrow_put(int64_t *at) {
     *out = *a;
     out->release = array_release;
     out->private_data = a;
+    for (int64_t i = 0; i < a->n_children; ++i) {
+      a->children[i]->release = array_keep;
+    }
   }
+}
+
+/* The C interface of DuckDB 1.2.2 always gives all columns and rows of a stream, even
+ * where the scan asked for less. A materialized step makes the scan ask for all. */
+static duckdb_state stream_view(duckdb_connection con, const char *name,
+                                ArrowProxy *p) {
+  char scan[40];
+  snprintf(scan, sizeof scan, "ziran_arrow_%d", p->number);
+  size_t length = strlen(name), used = 0;
+  char *quoted = malloc(length * 2 + 1), *sql = malloc(length * 2 + 200);
+  duckdb_state state = DuckDBError;
+  if (quoted && sql &&
+      duckdb_arrow_scan(con, scan, (duckdb_arrow_stream)&p->stream) == DuckDBSuccess) {
+    for (size_t i = 0; i < length; ++i) {
+      if (name[i] == '"') {
+        quoted[used++] = '"';
+      }
+      quoted[used++] = name[i];
+    }
+    quoted[used] = 0;
+    sprintf(sql,
+            "CREATE OR REPLACE VIEW \"%s\" AS WITH a AS MATERIALIZED (FROM %s) FROM a",
+            quoted, scan);
+    state = duckdb_query(con, sql, NULL);
+  }
+  free(quoted);
+  free(sql);
+  return state;
 }
 
 /* at: connection, name of the view, registration. */
@@ -659,6 +696,7 @@ static void op_arrow_scan(int64_t *at) {
                                         stream_keep, p};
   Instance *i = con->extra;
   p->next = i->streams;
+  p->number = p->next ? p->next->number + 1 : 1;
   i->streams = p;
-  at[0] = duckdb_arrow_scan(con->pointer, name, (duckdb_arrow_stream)&p->stream);
+  at[0] = stream_view(con->pointer, name, p);
 }
