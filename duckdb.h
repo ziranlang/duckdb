@@ -418,6 +418,9 @@ static inline void duckdb_free(void *p) {
 typedef struct _duckdb_value {
   struct _duckdb_logical_type type;
   duckdb_varint bytes;
+  struct _duckdb_value **items;
+  idx_t item_count;
+  bool is_null;
 
   union {
     duckdb_uhugeint bits;
@@ -443,11 +446,15 @@ static inline duckdb_value duckdb_create_null_value(void) {
 }
 
 static inline bool duckdb_is_null_value(duckdb_value v) {
-  return !v || v->type.id == DUCKDB_TYPE_SQLNULL;
+  return v && (v->is_null || v->type.id == DUCKDB_TYPE_SQLNULL);
 }
 
 static inline void duckdb_destroy_value(duckdb_value *v) {
   if (v && *v) {
+    for (idx_t i = 0; i < (*v)->item_count; i++) {
+      duckdb_destroy_value(&(*v)->items[i]);
+    }
+    free((*v)->items);
     zd_clear_type(&(*v)->type);
     free((*v)->bytes.data);
     free(*v);
@@ -955,7 +962,7 @@ static inline const char *zd_skip(const char *s) {
 }
 
 static inline bool zd_real(duckdb_value v, double *out) {
-  if (!v) {
+  if (!v || duckdb_is_null_value(v)) {
     return false;
   }
   duckdb_type id = v->type.id;
@@ -1036,7 +1043,7 @@ static inline bool zd_magnitude(duckdb_value v, duckdb_uhugeint *x, bool *negati
 }
 
 static inline bool zd_int_cast(duckdb_value v, duckdb_type id, int width, bool sign) {
-  if (!v) {
+  if (!v || duckdb_is_null_value(v)) {
     return false;
   }
   if (v->type.id == id) {
@@ -1111,7 +1118,7 @@ static inline duckdb_value duckdb_create_bool(bool x) {
 }
 
 static inline bool duckdb_get_bool(duckdb_value v) {
-  if (!v) {
+  if (!v || duckdb_is_null_value(v)) {
     return false;
   }
   bool b;
@@ -1214,7 +1221,7 @@ static inline int64_t zd_ticks(duckdb_type id) {
 /* Date extraction floors before the epoch. Precision reduction rounds milliseconds
  * and truncates seconds, as in DuckDB's timestamp casts. */
 static inline bool zd_temporal(duckdb_value v, duckdb_type target) {
-  if (!v) {
+  if (!v || duckdb_is_null_value(v)) {
     return false;
   }
   duckdb_type id = v->type.id;
@@ -1502,11 +1509,86 @@ static inline duckdb_varint duckdb_get_varint(duckdb_value v) {
   return b;
 }
 
+static inline bool zd_compound_id(duckdb_type id) {
+  return id == DUCKDB_TYPE_LIST || id == DUCKDB_TYPE_ARRAY || id == DUCKDB_TYPE_STRUCT;
+}
+
+typedef struct {
+  char *data;
+  size_t used, capacity;
+} zd_text;
+
+static inline bool zd_append(zd_text *out, const char *s, size_t len) {
+  if (len >= SIZE_MAX - out->used) {
+    return false;
+  }
+  size_t need = out->used + len + 1;
+  if (need > out->capacity) {
+    size_t capacity = need > SIZE_MAX / 2 ? need : need * 2;
+    char *data = realloc(out->data, capacity);
+    if (!data) {
+      return false;
+    }
+    out->data = data;
+    out->capacity = capacity;
+  }
+  memcpy(out->data + out->used, s, len);
+  out->used += len;
+  out->data[out->used] = 0;
+  return true;
+}
+
+static inline bool zd_format_child(zd_text *out, duckdb_value v) {
+  if (duckdb_is_null_value(v)) {
+    return zd_append(out, "NULL", 4);
+  }
+  if (!zd_compound_id(v->type.id)) {
+    if (v->type.id == DUCKDB_TYPE_VARCHAR) {
+      return zd_append(out, (const char *)v->bytes.data, v->bytes.size);
+    }
+    char *s = duckdb_get_varchar(v);
+    if (!s) {
+      return false;
+    }
+    bool ok = zd_append(out, s, strlen(s));
+    free(s);
+    return ok;
+  }
+  bool record = v->type.id == DUCKDB_TYPE_STRUCT;
+  if (!zd_append(out, record ? "{" : "[", 1)) {
+    return false;
+  }
+  for (idx_t i = 0; i < v->item_count; i++) {
+    if (i && !zd_append(out, ", ", 2)) {
+      return false;
+    }
+    if (record) {
+      const char *name = v->type.names[i];
+      if (!zd_append(out, "'", 1) || !zd_append(out, name, strlen(name)) ||
+          !zd_append(out, "': ", 3)) {
+        return false;
+      }
+    }
+    if (!zd_format_child(out, v->items[i])) {
+      return false;
+    }
+  }
+  return zd_append(out, record ? "}" : "]", 1);
+}
+
 static inline char *duckdb_get_varchar(duckdb_value v) {
-  if (!v) {
+  if (!v || duckdb_is_null_value(v)) {
     return NULL;
   }
   duckdb_type id = v->type.id;
+  if (zd_compound_id(id)) {
+    zd_text out = {0};
+    if (zd_format_child(&out, v)) {
+      return out.data;
+    }
+    free(out.data);
+    return NULL;
+  }
   if (id == DUCKDB_TYPE_VARINT) {
     idx_t len;
     return (char *)zd_radix(v->bytes.data, v->bytes.size, false, v->bytes.is_negative,
@@ -1593,6 +1675,227 @@ static inline char *duckdb_get_varchar(duckdb_value v) {
     return s;
   }
   return NULL;
+}
+
+/* A compound value owns a snapshot of its schema and each converted child.
+ * The constructor and extraction paths use the same recursive copy operation. */
+static inline bool zd_concrete_type(duckdb_logical_type t) {
+  if (!t || t->id == DUCKDB_TYPE_INVALID || t->id == DUCKDB_TYPE_ANY) {
+    return false;
+  }
+  for (idx_t i = 0; i < t->child_count; i++) {
+    if (!zd_concrete_type(t->children[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static inline duckdb_value zd_typed_value(duckdb_logical_type owned) {
+  if (!owned) {
+    return NULL;
+  }
+  duckdb_value v = zd_new(owned->id);
+  if (!v) {
+    duckdb_destroy_logical_type(&owned);
+    return NULL;
+  }
+  v->type = *owned;
+  free(owned);
+  return v;
+}
+
+static inline duckdb_value zd_copy_as(duckdb_value source, duckdb_logical_type target);
+
+static inline duckdb_value zd_compound(duckdb_logical_type owned, duckdb_value *values,
+                                       idx_t count) {
+  if ((!values && count) || count > SIZE_MAX / sizeof(duckdb_value) ||
+      !zd_concrete_type(owned)) {
+    duckdb_destroy_logical_type(&owned);
+    return NULL;
+  }
+  duckdb_value v = zd_typed_value(owned);
+  if (!v) {
+    return NULL;
+  }
+  if (count) {
+    v->items = calloc(count, sizeof(duckdb_value));
+    if (!v->items) {
+      goto fail;
+    }
+  }
+  for (idx_t i = 0; i < count; i++) {
+    duckdb_logical_type child =
+        v->type.children[v->type.id == DUCKDB_TYPE_STRUCT ? i : 0];
+    v->items[i] = zd_copy_as(values[i], child);
+    if (!v->items[i]) {
+      goto fail;
+    }
+    v->item_count++;
+  }
+  return v;
+fail:
+  duckdb_destroy_value(&v);
+  return NULL;
+}
+
+/* Numeric getters cast in place. Only run them on a private copy, and use
+ * the resulting type to distinguish failed casts from legitimate sentinels. */
+static inline bool zd_convert_child(duckdb_value v, duckdb_type id) {
+  if (id >= DUCKDB_TYPE_TINYINT && id <= DUCKDB_TYPE_BIGINT) {
+    return zd_int_cast(v, id, 8 << (id - DUCKDB_TYPE_TINYINT), true);
+  }
+  if (id >= DUCKDB_TYPE_UTINYINT && id <= DUCKDB_TYPE_UBIGINT) {
+    return zd_int_cast(v, id, 8 << (id - DUCKDB_TYPE_UTINYINT), false);
+  }
+  if (id == DUCKDB_TYPE_HUGEINT || id == DUCKDB_TYPE_UHUGEINT) {
+    return zd_int_cast(v, id, 128, id == DUCKDB_TYPE_HUGEINT);
+  }
+  if (id == DUCKDB_TYPE_BOOLEAN) {
+    duckdb_get_bool(v);
+  } else if (id == DUCKDB_TYPE_FLOAT) {
+    duckdb_get_float(v);
+  } else if (id == DUCKDB_TYPE_DOUBLE) {
+    duckdb_get_double(v);
+  } else if (id == DUCKDB_TYPE_UUID) {
+    duckdb_get_uuid(v);
+  } else if (id == DUCKDB_TYPE_VARCHAR) {
+    char *s = duckdb_get_varchar(v);
+    if (!s) {
+      return false;
+    }
+    zd_cast(v, id);
+    v->bytes.data = (uint8_t *)s;
+    v->bytes.size = strlen(s);
+  } else if (id == DUCKDB_TYPE_DATE || id == DUCKDB_TYPE_TIME || zd_ticks(id)) {
+    return zd_temporal(v, id);
+  }
+  return v->type.id == id;
+}
+
+static inline duckdb_value zd_copy_as(duckdb_value source, duckdb_logical_type target) {
+  if (!source || !target) {
+    return NULL;
+  }
+  if (duckdb_is_null_value(source)) {
+    duckdb_value v = zd_typed_value(zd_clone_type(target));
+    if (v) {
+      v->is_null = true;
+    }
+    return v;
+  }
+  duckdb_type id = target->id, from = source->type.id;
+  if (zd_compound_id(id)) {
+    if (id == DUCKDB_TYPE_STRUCT) {
+      if (from != id || target->child_count != source->item_count) {
+        return NULL;
+      }
+      /* Do not silently relabel fields when schemas differ. */
+      for (idx_t i = 0; i < source->item_count; i++) {
+        if (strcmp(target->names[i], source->type.names[i])) {
+          return NULL;
+        }
+      }
+    } else if ((from != DUCKDB_TYPE_LIST && from != DUCKDB_TYPE_ARRAY) ||
+               (id == DUCKDB_TYPE_ARRAY && target->array_size != source->item_count)) {
+      return NULL;
+    }
+    return zd_compound(zd_clone_type(target), source->items, source->item_count);
+  }
+  if (zd_compound_id(from)) {
+    return NULL;
+  }
+  if (id == from && id == DUCKDB_TYPE_DECIMAL &&
+      (target->width != source->type.width || target->scale != source->type.scale)) {
+    return NULL;
+  }
+  bool direct = id == from && id != DUCKDB_TYPE_ENUM;
+  duckdb_value v = zd_typed_value(zd_clone_type(direct ? target : &source->type));
+  if (!v) {
+    return NULL;
+  }
+  v->data = source->data;
+  if (source->bytes.data) {
+    v->bytes = source->bytes;
+    v->bytes.data = zd_copy(source->bytes.data, source->bytes.size);
+    if (!v->bytes.data) {
+      goto fail;
+    }
+  }
+  if (direct) {
+    return v;
+  }
+  if (id == DUCKDB_TYPE_ENUM) {
+    char *label = duckdb_get_varchar(v);
+    if (!label) {
+      goto fail;
+    }
+    idx_t i = 0;
+    while (i < target->count && strcmp(label, target->names[i])) {
+      i++;
+    }
+    free(label);
+    if (i == target->count) {
+      goto fail;
+    }
+    zd_cast(v, id);
+    v->data.bits.lower = i;
+  } else if (from != id && !zd_convert_child(v, id)) {
+    goto fail;
+  }
+  duckdb_logical_type type = zd_clone_type(target);
+  if (!type) {
+    goto fail;
+  }
+  zd_clear_type(&v->type);
+  v->type = *type;
+  free(type);
+  return v;
+fail:
+  duckdb_destroy_value(&v);
+  return NULL;
+}
+
+static inline duckdb_value duckdb_create_struct_value(duckdb_logical_type t,
+                                                      duckdb_value *values) {
+  if (!values || !t || t->id != DUCKDB_TYPE_STRUCT) {
+    return NULL;
+  }
+  return zd_compound(zd_clone_type(t), values, t->child_count);
+}
+
+static inline duckdb_value duckdb_create_list_value(duckdb_logical_type t,
+                                                    duckdb_value *values, idx_t count) {
+  if (!values) {
+    return NULL;
+  }
+  return zd_compound(duckdb_create_list_type(t), values, count);
+}
+
+static inline duckdb_value
+duckdb_create_array_value(duckdb_logical_type t, duckdb_value *values, idx_t count) {
+  if (!values) {
+    return NULL;
+  }
+  return zd_compound(duckdb_create_array_type(t, count), values, count);
+}
+
+static inline idx_t duckdb_get_list_size(duckdb_value v) {
+  return v && v->type.id == DUCKDB_TYPE_LIST ? v->item_count : 0;
+}
+
+static inline duckdb_value duckdb_get_list_child(duckdb_value v, idx_t index) {
+  if (index >= duckdb_get_list_size(v)) {
+    return NULL;
+  }
+  return zd_copy_as(v->items[index], v->type.children[0]);
+}
+
+static inline duckdb_value duckdb_get_struct_child(duckdb_value v, idx_t index) {
+  if (!v || v->type.id != DUCKDB_TYPE_STRUCT || index >= v->item_count) {
+    return NULL;
+  }
+  return zd_copy_as(v->items[index], v->type.children[index]);
 }
 
 /* DuckDB 1.2.2 flat data chunks. Only the chunk owns vector handles. */

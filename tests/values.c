@@ -8,6 +8,7 @@
 #include "scalars.h"
 #include "logical_types.h"
 #include "chunks.h"
+#include "structured_values.h"
 
 static void dates(void) {
   int days[] = {-2000000000, -719529, -719528, -1, 0, 11016, 2000000000};
@@ -100,6 +101,8 @@ int main(void) {
   nested_types();
   chunk_rows();
   nested_chunks();
+  structured_values();
+  structured_casts();
   CHECK_VALUE(date, duckdb_date, days);
   CHECK_VALUE(time, duckdb_time, micros);
   CHECK_VALUE(timestamp, duckdb_timestamp, micros);

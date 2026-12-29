@@ -20,7 +20,15 @@ The adapter uses the MIT DuckDB 1.2.2 `src/main/capi/duckdb_value-c.cpp` semanti
 - Destroy separately created types with `duckdb_destroy_logical_type`. Enum values own their dictionary independently. Constructors copy input buffers. Free returned strings, aliases, dictionary labels and the `data` of returned BLOB, BIT and VARINT records with `duckdb_free`, even if the source value has already been destroyed.
 - Use valid input layouts, distinct enum labels, representable decimals and finite civil times. Check infinities first. Validity writes require a writable mask of sufficient size. A missing read mask means all rows are valid.
 
-Conversions cover numeric and decimal reads, decimal integer strings, Boolean and UUID text, escaped blobs, bit strings, VARINT magnitudes, and finite timestamp precision and date/time extraction. Use matching getters outside these conversions. This subset excludes engine-dependent casts, general SQL literal parsing, named time zones, nested value construction, catalog registration, SQL execution and result sets.
+Conversions cover numeric and decimal reads, decimal integer strings, Boolean and UUID text, escaped blobs, bit strings, VARINT magnitudes, and finite timestamp precision and date/time extraction. Use matching getters outside these conversions. This subset excludes engine-dependent casts, general SQL literal parsing, named time zones, boxed MAP and UNION values, catalog registration, SQL execution and result sets.
+
+## Structured values
+
+Pass the element type to `duckdb_create_list_value` or `duckdb_create_array_value`. Pass the complete STRUCT type and one value per field to `duckdb_create_struct_value`. The constructors copy the schema and convert copies of the inputs. Use `duckdb_create_null_value()` for SQL NULL. A null C handle is invalid. SQL NULL children retain their declared type.
+
+Use `duckdb_get_list_size`, `duckdb_get_list_child` and `duckdb_get_struct_child` to inspect values. Each returned child is independently owned and must be released with `duckdb_destroy_value`. The LIST getters do not accept ARRAY. Inspect ARRAY length through its logical type. `duckdb_get_varchar` formats nested values when their scalar children support text conversion.
+
+For nested STRUCT inputs, use matching field names in the same order. Use matching decimal widths and scales. Unsupported conversions and invalid inputs return a null handle. `tests/structured_values.h` exercises these constructors and getters from `tests/values.c`.
 
 ## Nested logical types
 
