@@ -9,6 +9,9 @@
 #include "logical_types.h"
 #include "chunks.h"
 #include "structured_values.h"
+#if defined(REFERENCE) || defined(ZIRAN_DUCKDB_PROVIDER)
+#include "query_results.h"
+#endif
 
 static void dates(void) {
   int days[] = {-2000000000, -719529, -719528, -1, 0, 11016, 2000000000};
@@ -721,6 +724,17 @@ static void aggregate_functions(void) {
 int main(void) {
 #ifdef REFERENCE
   assert(strcmp(duckdb_library_version(), "v1.2.2") == 0);
+#endif
+#if defined(REFERENCE) || defined(ZIRAN_DUCKDB_PROVIDER)
+  materialized_results();
+#endif
+#ifndef REFERENCE
+  /* Reject incomplete provider input before any access or ownership transfer. */
+  zd_query_source incomplete = {0};
+  duckdb_result rejected;
+  assert(ziran_duckdb_adopt_result(&incomplete, &rejected) == DuckDBError);
+  assert(!rejected.internal_data);
+  duckdb_destroy_result(&rejected);
 #endif
   dates();
   numbers();

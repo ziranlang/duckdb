@@ -1,5 +1,6 @@
 # Unreleased
 
+- Read materialized DuckDB 1.2.2 queries as chunks or typed cells with column metadata and error details.
 - Run aggregate callbacks across local chunks with grouped state, overloads and cleanup on failure.
 - Define scalar function overloads and run C callbacks on local chunks with error and ownership handling.
 - Cast typed collections to MAP and UNION values and read independently owned map keys and values.

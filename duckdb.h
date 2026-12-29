@@ -3446,4 +3446,6 @@ static inline duckdb_state ziran_duckdb_execute_cast(ziran_duckdb_bound_cast bou
   *output = result;
   return DuckDBSuccess;
 }
+
+#include "results.h"
 #endif

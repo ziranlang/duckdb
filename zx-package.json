@@ -5,6 +5,6 @@
   "description": "DuckDB date, time, timestamp, HUGEINT and SQL null utilities.",
   "dependencies": {"ziran/time": "2bf3f2650c61e3da1c71655d472bbbbbb1ce0e79"},
   "entries": {"duckdb": {"source": "duckdb.c", "kind": "library"}},
-  "hosts": {"include": ["duckdb.h"]},
+  "hosts": {"include": ["duckdb.h", "results.h", "query_source.h", "provider.c"]},
   "assets": ["LICENSE", "LICENSE.duckdb"]
 }
