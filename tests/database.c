@@ -50,7 +50,52 @@ static void legacy(duckdb_connection con) {
          (unsigned long long)h.upper);
   duckdb_free(b.data);
   duckdb_free(s.data);
+  duckdb_uhugeint u = duckdb_value_uhugeint(&r, 10, 0);
+  duckdb_interval span = duckdb_value_interval(&r, 20, 0);
+  printf(
+      "integers %d %d %d %lld %u %u %u %llu %llx\n", duckdb_value_int8(&r, 1, 0),
+      duckdb_value_int16(&r, 2, 0), duckdb_value_boolean(&r, 0, 0),
+      (long long)duckdb_value_int64(&r, 4, 0), (unsigned)duckdb_value_uint8(&r, 5, 0),
+      (unsigned)duckdb_value_uint16(&r, 6, 0), (unsigned)duckdb_value_uint32(&r, 7, 0),
+      (unsigned long long)duckdb_value_uint64(&r, 8, 0), (unsigned long long)u.upper);
+  printf("others %.2f %d %lld %lld %d/%d/%lld\n", (double)duckdb_value_float(&r, 11, 0),
+         (int)duckdb_value_date(&r, 17, 0).days,
+         (long long)duckdb_value_time(&r, 18, 0).micros,
+         (long long)duckdb_value_timestamp(&r, 19, 0).micros, (int)span.months,
+         (int)span.days, (long long)span.micros);
+  printf("borrowed %s, %s\n", duckdb_value_varchar_internal(&r, 21, 0),
+         duckdb_value_string_internal(&r, 22, 0).data);
   printf("chunk after cells %d\n", duckdb_fetch_chunk(r) != NULL);
+  duckdb_destroy_result(&r);
+}
+
+/* Chunks by index, and the full type of each column. */
+static void indexed(duckdb_connection con) {
+  duckdb_result r;
+  CHECK(duckdb_query(con,
+                     "SELECT x, [x] AS l, {'a': x} AS s, x::DECIMAL(12, 3) AS d "
+                     "FROM range(5000) t(x)",
+                     &r));
+  for (idx_t i = 0; i < duckdb_column_count(&r); i++) {
+    duckdb_logical_type t = duckdb_column_logical_type(&r, i);
+    printf("%s is %d", duckdb_column_name(&r, i), (int)duckdb_get_type_id(t));
+    if (duckdb_get_type_id(t) == DUCKDB_TYPE_LIST) {
+      duckdb_logical_type child = duckdb_list_type_child_type(t);
+      printf(" of %d", (int)duckdb_get_type_id(child));
+      duckdb_destroy_logical_type(&child);
+    } else if (duckdb_get_type_id(t) == DUCKDB_TYPE_DECIMAL) {
+      printf(" with %d.%d", (int)duckdb_decimal_width(t), (int)duckdb_decimal_scale(t));
+    }
+    printf("\n");
+    duckdb_destroy_logical_type(&t);
+  }
+  for (idx_t i = duckdb_result_chunk_count(r); i-- > 0;) {
+    duckdb_data_chunk chunk = duckdb_result_get_chunk(r, i);
+    printf("chunk %d\n", (int)i);
+    show_chunk(chunk);
+    duckdb_destroy_data_chunk(&chunk);
+  }
+  printf("past the end %d\n", duckdb_result_get_chunk(r, 99) != NULL);
   duckdb_destroy_result(&r);
 }
 
@@ -327,6 +372,7 @@ int main(void) {
   show_query(con, "SELECT * FROM missing");
   printf("no result %d\n", (int)duckdb_query(con, "SELECT 1", NULL));
   legacy(con);
+  indexed(con);
   statements(con);
   bindings(con);
   extracted(con);
