@@ -2559,7 +2559,13 @@ static inline duckdb_vector duckdb_array_vector_get_child(duckdb_vector v) {
  * executable and its extra data are shared until the last signature is destroyed. */
 typedef void (*duckdb_delete_callback_t)(void *data);
 
+typedef enum duckdb_cast_mode {
+  DUCKDB_CAST_NORMAL = 0,
+  DUCKDB_CAST_TRY = 1
+} duckdb_cast_mode;
+
 typedef struct _duckdb_function_info {
+  duckdb_cast_mode mode;
   void *extra;
   bool failed;
   char *error;
@@ -3252,5 +3258,192 @@ done:
     free(info.error);
   }
   return *output ? DuckDBSuccess : DuckDBError;
+}
+
+/* DuckDB 1.2.2 cast_function-c.cpp keeps extra data on the registered cast,
+ * never on the temporary descriptor. Local binding has the same lifetime. */
+typedef bool (*duckdb_cast_function_t)(duckdb_function_info, idx_t, duckdb_vector,
+                                       duckdb_vector);
+
+typedef struct _duckdb_cast_function {
+  duckdb_logical_type source, target;
+  int64_t cost;
+  duckdb_cast_function_t execute;
+  void *extra;
+  duckdb_delete_callback_t destroy;
+} *duckdb_cast_function;
+
+static inline duckdb_cast_function duckdb_create_cast_function(void) {
+  duckdb_cast_function f = calloc(1, sizeof(struct _duckdb_cast_function));
+  if (f) {
+    f->cost = -1;
+  }
+  return f;
+}
+
+static inline void duckdb_destroy_cast_function(duckdb_cast_function *f) {
+  if (f && *f) {
+    duckdb_destroy_logical_type(&(*f)->source);
+    duckdb_destroy_logical_type(&(*f)->target);
+    free(*f);
+    *f = NULL;
+  }
+}
+
+static inline void zd_cast_type(duckdb_logical_type *slot, duckdb_logical_type type) {
+  if (type) {
+    duckdb_logical_type copy = zd_clone_type(type);
+    duckdb_destroy_logical_type(slot);
+    *slot = copy;
+  }
+}
+
+static inline void duckdb_cast_function_set_source_type(duckdb_cast_function f,
+                                                        duckdb_logical_type type) {
+  if (f) {
+    zd_cast_type(&f->source, type);
+  }
+}
+
+static inline void duckdb_cast_function_set_target_type(duckdb_cast_function f,
+                                                        duckdb_logical_type type) {
+  if (f) {
+    zd_cast_type(&f->target, type);
+  }
+}
+
+static inline void duckdb_cast_function_set_implicit_cast_cost(duckdb_cast_function f,
+                                                               int64_t cost) {
+  if (f) {
+    f->cost = cost;
+  }
+}
+
+static inline void duckdb_cast_function_set_function(duckdb_cast_function f,
+                                                     duckdb_cast_function_t execute) {
+  if (f && execute) {
+    f->execute = execute;
+  }
+}
+
+static inline void
+duckdb_cast_function_set_extra_info(duckdb_cast_function f, void *extra,
+                                    duckdb_delete_callback_t destroy) {
+  if (f && extra) {
+    f->extra = extra;
+    f->destroy = destroy;
+  }
+}
+
+static inline void *duckdb_cast_function_get_extra_info(duckdb_function_info info) {
+  return info ? info->extra : NULL;
+}
+
+static inline duckdb_cast_mode
+duckdb_cast_function_get_cast_mode(duckdb_function_info info) {
+  return info->mode;
+}
+
+static inline void duckdb_cast_function_set_error(duckdb_function_info info,
+                                                  const char *error) {
+  duckdb_scalar_function_set_error(info, error);
+}
+
+static inline void duckdb_cast_function_set_row_error(duckdb_function_info info,
+                                                      const char *error, idx_t row,
+                                                      duckdb_vector output) {
+  duckdb_cast_function_set_error(info, error);
+  if (output && row < output->capacity) {
+    duckdb_vector_ensure_validity_writable(output);
+    duckdb_validity_set_row_invalid(output->validity, row);
+  }
+}
+
+typedef struct zd_bound_cast {
+  struct _duckdb_cast_function function;
+} *ziran_duckdb_bound_cast;
+
+static inline ziran_duckdb_bound_cast ziran_duckdb_bind_cast(duckdb_cast_function f) {
+  if (!f || !f->execute || !zd_concrete_type(f->source) ||
+      !zd_concrete_type(f->target)) {
+    return NULL;
+  }
+  ziran_duckdb_bound_cast bound = malloc(sizeof(struct zd_bound_cast));
+  if (!bound) {
+    return NULL;
+  }
+  duckdb_cast_function copy = &bound->function;
+  *copy = *f;
+  copy->source = zd_clone_type(f->source);
+  copy->target = zd_clone_type(f->target);
+  if (!copy->source || !copy->target) {
+    duckdb_destroy_logical_type(&copy->source);
+    duckdb_destroy_logical_type(&copy->target);
+    free(bound);
+    return NULL;
+  }
+  /* Transfer the cleanup obligation only after both schema copies succeed. */
+  f->extra = NULL;
+  f->destroy = NULL;
+  return bound;
+}
+
+static inline void ziran_duckdb_destroy_bound_cast(ziran_duckdb_bound_cast *bound) {
+  if (bound && *bound) {
+    duckdb_cast_function f = &(*bound)->function;
+    if (f->extra && f->destroy) {
+      f->destroy(f->extra);
+    }
+    duckdb_destroy_logical_type(&f->source);
+    duckdb_destroy_logical_type(&f->target);
+    free(*bound);
+    *bound = NULL;
+  }
+}
+
+static inline duckdb_state ziran_duckdb_execute_cast(ziran_duckdb_bound_cast bound,
+                                                     duckdb_cast_mode mode,
+                                                     duckdb_data_chunk input,
+                                                     duckdb_data_chunk *output,
+                                                     char **error) {
+  if (error) {
+    *error = NULL;
+  }
+  if (!output) {
+    return DuckDBError;
+  }
+  *output = NULL;
+  if (!bound || !input || input->count != 1 ||
+      (mode != DUCKDB_CAST_NORMAL && mode != DUCKDB_CAST_TRY)) {
+    return DuckDBError;
+  }
+  duckdb_cast_function f = &bound->function;
+  if (!zd_parameter_matches(f->source, input->columns[0]->type)) {
+    return DuckDBError;
+  }
+  duckdb_data_chunk result = duckdb_create_data_chunk(&f->target, 1);
+  if (!result) {
+    return DuckDBError;
+  }
+  result->size = input->size;
+  struct _duckdb_function_info info = {0};
+  info.mode = mode;
+  info.extra = f->extra;
+  /* The return flag controls failure. TRY keeps the validity written by the callback.
+   */
+  if (input->size &&
+      !f->execute(&info, input->size, input->columns[0], result->columns[0]) &&
+      mode == DUCKDB_CAST_NORMAL) {
+    duckdb_destroy_data_chunk(&result);
+    if (error) {
+      *error = info.error;
+    } else {
+      free(info.error);
+    }
+    return DuckDBError;
+  }
+  free(info.error);
+  *output = result;
+  return DuckDBSuccess;
 }
 #endif

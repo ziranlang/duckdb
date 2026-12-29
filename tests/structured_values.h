@@ -117,3 +117,136 @@ static void structured_casts(void) {
   duckdb_destroy_value(&x);
   duckdb_destroy_value(&n);
 }
+
+struct cast_context {
+  int released, normal, tried;
+};
+
+static void release_cast_context(void *data) {
+  struct cast_context *ctx = data;
+  ctx->released++;
+}
+
+static bool integer_pairs(duckdb_function_info info, idx_t count, duckdb_vector input,
+                          duckdb_vector output) {
+  struct cast_context *ctx = duckdb_cast_function_get_extra_info(info);
+  assert(ctx && !ctx->released);
+  bool trying = duckdb_cast_function_get_cast_mode(info) == DUCKDB_CAST_TRY;
+  if (trying) {
+    ctx->tried++;
+  } else {
+    ctx->normal++;
+  }
+  int32_t *values = duckdb_vector_get_data(input);
+  duckdb_list_entry *entries = duckdb_vector_get_data(output);
+  assert(duckdb_list_vector_reserve(output, count * 2) == DuckDBSuccess);
+  int32_t *items = duckdb_vector_get_data(duckdb_list_vector_get_child(output));
+  idx_t used = 0;
+  bool success = true;
+  for (idx_t i = 0; i < count; i++) {
+    entries[i].offset = used;
+    entries[i].length = 0;
+    if (!duckdb_validity_row_is_valid(duckdb_vector_get_validity(input), i)) {
+      duckdb_vector_ensure_validity_writable(output);
+      duckdb_validity_set_row_invalid(duckdb_vector_get_validity(output), i);
+    } else if (values[i] < 0) {
+      if (!trying) {
+        duckdb_cast_function_set_error(info, "negative pair");
+        return false;
+      }
+      duckdb_cast_function_set_row_error(info, "negative pair", i, output);
+      success = false;
+    } else {
+      entries[i].length = 2;
+      items[used++] = values[i];
+      items[used++] = -values[i];
+    }
+  }
+  assert(duckdb_list_vector_set_size(output, used) == DuckDBSuccess);
+  return success;
+}
+
+static void cast_pairs(void) {
+  struct cast_context ctx = {0};
+  duckdb_logical_type integer = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
+  duckdb_logical_type list = duckdb_create_list_type(integer);
+  duckdb_cast_function f = duckdb_create_cast_function();
+  duckdb_cast_function_set_extra_info(f, &ctx, release_cast_context);
+  duckdb_destroy_cast_function(&f);
+  assert(!f && !ctx.released);
+  f = duckdb_create_cast_function();
+  duckdb_cast_function_set_source_type(f, integer);
+  duckdb_cast_function_set_target_type(f, list);
+  duckdb_cast_function_set_implicit_cast_cost(f, 42);
+  duckdb_cast_function_set_function(f, integer_pairs);
+  duckdb_cast_function_set_extra_info(f, &ctx, release_cast_context);
+#ifndef REFERENCE
+  duckdb_data_chunk input = duckdb_create_data_chunk(&integer, 1);
+#endif
+  duckdb_destroy_logical_type(&integer);
+  duckdb_destroy_logical_type(&list);
+#ifdef REFERENCE
+  duckdb_database db;
+  duckdb_connection con;
+  duckdb_result query;
+  assert(duckdb_open(NULL, &db) == DuckDBSuccess);
+  assert(duckdb_connect(db, &con) == DuckDBSuccess);
+  assert(duckdb_register_cast_function(con, f) == DuckDBSuccess);
+#else
+  ziran_duckdb_bound_cast bound = ziran_duckdb_bind_cast(f);
+  assert(bound && bound->function.cost == 42);
+#endif
+  duckdb_destroy_cast_function(&f);
+  assert(!f && !ctx.released);
+  duckdb_data_chunk result = NULL;
+#ifdef REFERENCE
+  assert(duckdb_query(con, "SELECT x::INTEGER[] FROM (VALUES (3),(-1)) t(x)", &query) ==
+         DuckDBError);
+  assert(strstr(duckdb_result_error(&query), "negative pair"));
+  duckdb_destroy_result(&query);
+  assert(duckdb_query(
+             con,
+             "SELECT TRY_CAST(x AS INTEGER[]) FROM (VALUES (3),(-1),(NULL),(8)) t(x)",
+             &query) == DuckDBSuccess);
+  result = duckdb_result_get_chunk(query, 0);
+  duckdb_destroy_result(&query);
+  duckdb_disconnect(&con);
+  duckdb_close(&db);
+#else
+  duckdb_vector column = duckdb_data_chunk_get_vector(input, 0);
+  int32_t *values = duckdb_vector_get_data(column);
+  values[0] = 3;
+  values[1] = -1;
+  values[3] = 8;
+  duckdb_vector_ensure_validity_writable(column);
+  duckdb_validity_set_row_invalid(duckdb_vector_get_validity(column), 2);
+  duckdb_data_chunk_set_size(input, 2);
+  char *error = NULL;
+  assert(ziran_duckdb_execute_cast(bound, DUCKDB_CAST_NORMAL, input, &result, &error) ==
+         DuckDBError);
+  assert(!result && error && !strcmp(error, "negative pair"));
+  duckdb_free(error);
+  duckdb_data_chunk_set_size(input, 4);
+  assert(ziran_duckdb_execute_cast(bound, DUCKDB_CAST_TRY, input, &result, &error) ==
+         DuckDBSuccess);
+  assert(!error);
+  duckdb_destroy_data_chunk(&input);
+  ziran_duckdb_destroy_bound_cast(&bound);
+#endif
+  assert(ctx.normal && ctx.tried && ctx.released == 1);
+  assert(duckdb_data_chunk_get_size(result) == 4);
+  duckdb_vector out = duckdb_data_chunk_get_vector(result, 0);
+  duckdb_list_entry *entries = duckdb_vector_get_data(out);
+  int32_t *items = duckdb_vector_get_data(duckdb_list_vector_get_child(out));
+  for (idx_t i = 0; i < 4; i++) {
+    bool valid = duckdb_validity_row_is_valid(duckdb_vector_get_validity(out), i);
+    assert(valid == (i == 0 || i == 3));
+    if (valid) {
+      idx_t start = entries[i].offset;
+      assert(entries[i].length == 2 && start + 2 <= duckdb_list_vector_get_size(out));
+      assert(items[start] == (i ? 8 : 3) && items[start + 1] == -items[start]);
+      printf("cast pair %d %d\n", items[start], items[start + 1]);
+    }
+  }
+  duckdb_destroy_data_chunk(&result);
+}

@@ -50,6 +50,12 @@ LIST and MAP use `duckdb_list_entry` offsets and lengths. Reserve child capacity
 
 `tests/chunks.h` calls all 23 chunk, vector and string access APIs against DuckDB 1.2.2, native C99 and ZX. It exercises 2,048 rows and grows a LIST of STRUCTs containing ARRAY and VARCHAR fields to 2,081 elements. This interface builds local flat batches. It does not fetch SQL results or append to an engine.
 
+## Cast callbacks
+
+DuckDB 1.2.2’s MIT `src/main/capi/cast_function-c.cpp` defines the callback contract. The C99 implementation reuses the module’s nested type copies and flat vectors. Set source and target types on a `duckdb_cast_function`, then supply a callback. The descriptor copies both schemas. Its extra data remains caller-owned until `ziran_duckdb_bind_cast` succeeds. Binding snapshots the signature and callback and transfers the extra data to the bound cast, clearing it on the descriptor. Destroy the descriptor with `duckdb_destroy_cast_function` and the binding with `ziran_duckdb_destroy_bound_cast`. Only the binding runs the data destructor.
+
+Pass a matching single-column chunk to `ziran_duckdb_execute_cast(bound, mode, input, &output, &error)`. The callback writes output validity, including input nulls. Returning false in `DUCKDB_CAST_NORMAL` discards the output and returns `DuckDBError`. In `DUCKDB_CAST_TRY`, use `duckdb_cast_function_set_row_error` for each failed row and continue filling the vector. The caller owns both chunks and frees any copied error with `duckdb_free`. The local executor retains the implicit cost as metadata and performs explicit casts only. SQL registration and implicit cast selection require the engine.
+
 ## Scalar function callbacks
 
 Create a `duckdb_scalar_function`, set its name, parameter and return types, and supply a C callback with `duckdb_scalar_function_set_function`. Add it to a `duckdb_scalar_function_set`. The set copies the signature and shares the callback and extra data as in DuckDB 1.2.2 `scalar_function-c.cpp`. Destroy the original function and parameter types independently. The extra-data destructor runs when the last owner releases the callback.

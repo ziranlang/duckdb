@@ -734,6 +734,7 @@ int main(void) {
   nested_chunks();
   structured_values();
   structured_casts();
+  cast_pairs();
   maps_and_unions();
   scalar_functions();
   scalar_nulls();
