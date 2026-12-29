@@ -1,5 +1,6 @@
 # Unreleased
 
+- Cast typed collections to MAP and UNION values and read independently owned map keys and values.
 - Construct boxed LIST, ARRAY and STRUCT values and extract independent children with typed SQL nulls.
 - Fill and reuse DuckDB data chunks with flat and nested vectors, strings and null masks.
 - Build and inspect nested LIST, ARRAY, MAP, STRUCT and UNION logical types.

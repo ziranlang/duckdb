@@ -1510,7 +1510,8 @@ static inline duckdb_varint duckdb_get_varint(duckdb_value v) {
 }
 
 static inline bool zd_compound_id(duckdb_type id) {
-  return id == DUCKDB_TYPE_LIST || id == DUCKDB_TYPE_ARRAY || id == DUCKDB_TYPE_STRUCT;
+  return id == DUCKDB_TYPE_LIST || id == DUCKDB_TYPE_ARRAY ||
+         id == DUCKDB_TYPE_STRUCT || id == DUCKDB_TYPE_MAP || id == DUCKDB_TYPE_UNION;
 }
 
 typedef struct {
@@ -1554,12 +1555,16 @@ static inline bool zd_format_child(zd_text *out, duckdb_value v) {
     free(s);
     return ok;
   }
+  if (v->type.id == DUCKDB_TYPE_UNION) {
+    return zd_format_child(out, v->items[0]);
+  }
+  bool map = v->type.id == DUCKDB_TYPE_MAP;
   bool record = v->type.id == DUCKDB_TYPE_STRUCT;
-  if (!zd_append(out, record ? "{" : "[", 1)) {
+  if (!zd_append(out, (record || map) ? "{" : "[", 1)) {
     return false;
   }
   for (idx_t i = 0; i < v->item_count; i++) {
-    if (i && !zd_append(out, ", ", 2)) {
+    if (i && !(map && i % 2 ? zd_append(out, "=", 1) : zd_append(out, ", ", 2))) {
       return false;
     }
     if (record) {
@@ -1573,7 +1578,7 @@ static inline bool zd_format_child(zd_text *out, duckdb_value v) {
       return false;
     }
   }
-  return zd_append(out, record ? "}" : "]", 1);
+  return zd_append(out, (record || map) ? "}" : "]", 1);
 }
 
 static inline char *duckdb_get_varchar(duckdb_value v) {
@@ -1707,6 +1712,32 @@ static inline duckdb_value zd_typed_value(duckdb_logical_type owned) {
 
 static inline duckdb_value zd_copy_as(duckdb_value source, duckdb_logical_type target);
 
+/* MAP stores alternating typed keys and values. Check uniqueness after
+ * conversion so that e.g. 01 and 1 collide for INTEGER keys. */
+static inline bool zd_key_equal(duckdb_value a, duckdb_value b) {
+  if (a->is_null || b->is_null) {
+    return a->is_null == b->is_null;
+  }
+  if (a->bytes.data) {
+    return a->bytes.size == b->bytes.size &&
+           a->bytes.is_negative == b->bytes.is_negative &&
+           !memcmp(a->bytes.data, b->bytes.data, a->bytes.size);
+  }
+  if (a->type.id == DUCKDB_TYPE_DOUBLE || a->type.id == DUCKDB_TYPE_FLOAT) {
+    return a->data.real == b->data.real || (isnan(a->data.real) && isnan(b->data.real));
+  }
+  if (a->item_count != b->item_count || a->data.bits.lower != b->data.bits.lower ||
+      a->data.bits.upper != b->data.bits.upper) {
+    return false;
+  }
+  for (idx_t i = 0; i < a->item_count; i++) {
+    if (!zd_key_equal(a->items[i], b->items[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static inline duckdb_value zd_compound(duckdb_logical_type owned, duckdb_value *values,
                                        idx_t count) {
   if ((!values && count) || count > SIZE_MAX / sizeof(duckdb_value) ||
@@ -1725,13 +1756,24 @@ static inline duckdb_value zd_compound(duckdb_logical_type owned, duckdb_value *
     }
   }
   for (idx_t i = 0; i < count; i++) {
-    duckdb_logical_type child =
-        v->type.children[v->type.id == DUCKDB_TYPE_STRUCT ? i : 0];
+    duckdb_logical_type child = v->type.children[v->type.id == DUCKDB_TYPE_STRUCT ? i
+                                                 : v->type.id == DUCKDB_TYPE_MAP ? i % 2
+                                                                                 : 0];
     v->items[i] = zd_copy_as(values[i], child);
     if (!v->items[i]) {
       goto fail;
     }
     v->item_count++;
+    if (v->type.id == DUCKDB_TYPE_MAP && i % 2 == 0) {
+      if (duckdb_is_null_value(v->items[i])) {
+        goto fail;
+      }
+      for (idx_t j = 0; j < i; j += 2) {
+        if (zd_key_equal(v->items[i], v->items[j])) {
+          goto fail;
+        }
+      }
+    }
   }
   return v;
 fail:
@@ -1773,6 +1815,199 @@ static inline bool zd_convert_child(duckdb_value v, duckdb_type id) {
   return v->type.id == id;
 }
 
+/* DuckDB 1.2.2 constructs MAP values through typed casts. Split only at
+ * top-level delimiters, leaving nested literals for the child cast. */
+static inline duckdb_value zd_token(const char **cursor, char close, bool key) {
+  const char *start = zd_skip(*cursor), *p = start;
+  char quote = 0;
+  size_t depth = 0;
+  while (*p) {
+    char c = *p;
+    if (quote) {
+      if (c == '\\' && p[1]) {
+        p++;
+      } else if (c == quote) {
+        quote = 0;
+      }
+    } else if (c == '\'' || c == '"') {
+      quote = c;
+    } else if (c == '[' || c == '{') {
+      depth++;
+    } else if (!depth && (c == close || c == ',' || (key && c == '='))) {
+      break;
+    } else if (c == ']' || c == '}') {
+      if (!depth) {
+        return NULL;
+      }
+      depth--;
+    }
+    p++;
+  }
+  if (!*p || quote || depth || (key && *p != '=')) {
+    return NULL;
+  }
+  *cursor = p;
+  while (p > start && (p[-1] == ' ' || (p[-1] >= 9 && p[-1] <= 13))) {
+    p--;
+  }
+  size_t n = p - start;
+  if (n == 4 && (start[0] | 32) == 'n' && (start[1] | 32) == 'u' &&
+      (start[2] | 32) == 'l' && (start[3] | 32) == 'l') {
+    return duckdb_create_null_value();
+  }
+  if (n >= 2 && (*start == '\'' || *start == '"') && p[-1] == *start) {
+    duckdb_value token = duckdb_create_varchar_length(start + 1, n - 2);
+    if (!token) {
+      return NULL;
+    }
+    uint8_t *bytes = token->bytes.data;
+    idx_t used = 0;
+    for (idx_t i = 0; i < token->bytes.size; i++) {
+      if (bytes[i] == '\\' && i + 1 < token->bytes.size) {
+        i++;
+      }
+      bytes[used++] = bytes[i];
+    }
+    bytes[used] = 0;
+    token->bytes.size = used;
+    return token;
+  }
+  return duckdb_create_varchar_length(start, n);
+}
+
+static inline duckdb_value zd_parse_collection(duckdb_value source,
+                                               duckdb_logical_type target) {
+  bool map = target->id == DUCKDB_TYPE_MAP;
+  char close = map ? '}' : ']';
+  const char *s = (const char *)source->bytes.data, *p = zd_skip(s);
+  if (*p != (map ? '{' : '[')) {
+    return NULL;
+  }
+  p = zd_skip(p + 1);
+  duckdb_value *parts = NULL, result = NULL;
+  idx_t count = 0, capacity = 0;
+  while (*p != close) {
+    if (count == capacity) {
+      if (capacity > SIZE_MAX / sizeof(duckdb_value) / 2) {
+        goto done;
+      }
+      capacity = capacity ? capacity * 2 : 8;
+      duckdb_value *more = realloc(parts, capacity * sizeof(duckdb_value));
+      if (!more) {
+        goto done;
+      }
+      parts = more;
+    }
+    bool key = map && count % 2 == 0;
+    duckdb_value part = zd_token(&p, close, key);
+    if (!part) {
+      goto done;
+    }
+    parts[count++] = part;
+    if (*p == close) {
+      break;
+    }
+    p = zd_skip(p + 1);
+    if (*p == close && !key) {
+      goto done;
+    }
+    if (*p == close && key) {
+      parts[count] = duckdb_create_varchar("");
+      if (!parts[count]) {
+        goto done;
+      }
+      count++;
+    }
+  }
+  if (zd_skip(p + 1) != s + source->bytes.size ||
+      (target->id == DUCKDB_TYPE_ARRAY && target->array_size != count)) {
+    goto done;
+  }
+  result = zd_compound(zd_clone_type(target), parts, count);
+done:
+  for (idx_t i = 0; i < count; i++) {
+    duckdb_destroy_value(&parts[i]);
+  }
+  free(parts);
+  return result;
+}
+
+/* Cost ordering from DuckDB's cast_rules.cpp for implicit numeric widening. */
+static inline int zd_member_cost(duckdb_type from, duckdb_type to) {
+  if (from == to) {
+    return 0;
+  }
+  if (from == DUCKDB_TYPE_FLOAT && to == DUCKDB_TYPE_DOUBLE) {
+    return 104;
+  }
+  bool sign = from >= DUCKDB_TYPE_TINYINT && from <= DUCKDB_TYPE_BIGINT;
+  bool unsign = from >= DUCKDB_TYPE_UTINYINT && from <= DUCKDB_TYPE_UBIGINT;
+  if (!sign && !unsign && from != DUCKDB_TYPE_HUGEINT && from != DUCKDB_TYPE_UHUGEINT) {
+    return -1;
+  }
+  if (to == DUCKDB_TYPE_DOUBLE) {
+    return 104;
+  }
+  if (to == DUCKDB_TYPE_FLOAT) {
+    return 110;
+  }
+  if (to == DUCKDB_TYPE_HUGEINT && (sign || unsign)) {
+    return 103;
+  }
+  if (unsign &&
+      (to == DUCKDB_TYPE_UHUGEINT || (to > from && to <= DUCKDB_TYPE_UBIGINT))) {
+    return 110;
+  }
+  if ((sign || unsign) && to >= DUCKDB_TYPE_TINYINT && to <= DUCKDB_TYPE_BIGINT &&
+      to - DUCKDB_TYPE_TINYINT >
+          from - (sign ? DUCKDB_TYPE_TINYINT : DUCKDB_TYPE_UTINYINT)) {
+    return to == DUCKDB_TYPE_BIGINT ? 101 : to == DUCKDB_TYPE_INTEGER ? 102 : 110;
+  }
+  return -1;
+}
+
+static inline duckdb_value zd_union_cast(duckdb_value source,
+                                         duckdb_logical_type target) {
+  idx_t selected = 0;
+  int best = 1000;
+  bool ambiguous = false;
+  if (source->type.id == DUCKDB_TYPE_UNION) {
+    const char *name = source->type.names[source->data.bits.lower];
+    while (selected < target->count && strcmp(name, target->names[selected])) {
+      selected++;
+    }
+    if (selected == target->count) {
+      return NULL;
+    }
+    source = source->items[0];
+  } else {
+    for (idx_t i = 0; i < target->count; i++) {
+      int cost = zd_member_cost(source->type.id, target->children[i]->id);
+      if (cost < 0 || cost > best) {
+        continue;
+      }
+      ambiguous = cost == best;
+      selected = i;
+      best = cost;
+    }
+    if (ambiguous || best == 1000) {
+      return NULL;
+    }
+  }
+  duckdb_value v = zd_typed_value(zd_clone_type(target));
+  if (!v) {
+    return NULL;
+  }
+  v->items = calloc(1, sizeof(duckdb_value));
+  if (!v->items || !(v->items[0] = zd_copy_as(source, target->children[selected]))) {
+    duckdb_destroy_value(&v);
+    return NULL;
+  }
+  v->item_count = 1;
+  v->data.bits.lower = selected;
+  return v;
+}
+
 static inline duckdb_value zd_copy_as(duckdb_value source, duckdb_logical_type target) {
   if (!source || !target) {
     return NULL;
@@ -1785,6 +2020,18 @@ static inline duckdb_value zd_copy_as(duckdb_value source, duckdb_logical_type t
     return v;
   }
   duckdb_type id = target->id, from = source->type.id;
+  if (id == DUCKDB_TYPE_UNION) {
+    return zd_union_cast(source, target);
+  }
+  if (from == DUCKDB_TYPE_VARCHAR &&
+      (id == DUCKDB_TYPE_LIST || id == DUCKDB_TYPE_ARRAY || id == DUCKDB_TYPE_MAP)) {
+    return zd_parse_collection(source, target);
+  }
+  if (id == DUCKDB_TYPE_MAP) {
+    return from == id
+               ? zd_compound(zd_clone_type(target), source->items, source->item_count)
+               : NULL;
+  }
   if (zd_compound_id(id)) {
     if (id == DUCKDB_TYPE_STRUCT) {
       if (from != id || target->child_count != source->item_count) {
@@ -1803,7 +2050,22 @@ static inline duckdb_value zd_copy_as(duckdb_value source, duckdb_logical_type t
     return zd_compound(zd_clone_type(target), source->items, source->item_count);
   }
   if (zd_compound_id(from)) {
-    return NULL;
+    if (id != DUCKDB_TYPE_VARCHAR) {
+      return NULL;
+    }
+    zd_text out = {0};
+    if (!zd_format_child(&out, source)) {
+      free(out.data);
+      return NULL;
+    }
+    duckdb_value text = zd_typed_value(zd_clone_type(target));
+    if (!text) {
+      free(out.data);
+      return NULL;
+    }
+    text->bytes.data = (uint8_t *)out.data;
+    text->bytes.size = out.used;
+    return text;
   }
   if (id == from && id == DUCKDB_TYPE_DECIMAL &&
       (target->width != source->type.width || target->scale != source->type.scale)) {
@@ -1878,6 +2140,21 @@ duckdb_create_array_value(duckdb_logical_type t, duckdb_value *values, idx_t cou
     return NULL;
   }
   return zd_compound(duckdb_create_array_type(t, count), values, count);
+}
+
+static inline idx_t duckdb_get_map_size(duckdb_value v) {
+  return v && v->type.id == DUCKDB_TYPE_MAP ? v->item_count / 2 : 0;
+}
+
+static inline duckdb_value duckdb_get_map_key(duckdb_value v, idx_t i) {
+  return i < duckdb_get_map_size(v) ? zd_copy_as(v->items[2 * i], v->type.children[0])
+                                    : NULL;
+}
+
+static inline duckdb_value duckdb_get_map_value(duckdb_value v, idx_t i) {
+  return i < duckdb_get_map_size(v)
+             ? zd_copy_as(v->items[2 * i + 1], v->type.children[1])
+             : NULL;
 }
 
 static inline idx_t duckdb_get_list_size(duckdb_value v) {

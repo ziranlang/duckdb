@@ -20,13 +20,17 @@ The adapter uses the MIT DuckDB 1.2.2 `src/main/capi/duckdb_value-c.cpp` semanti
 - Destroy separately created types with `duckdb_destroy_logical_type`. Enum values own their dictionary independently. Constructors copy input buffers. Free returned strings, aliases, dictionary labels and the `data` of returned BLOB, BIT and VARINT records with `duckdb_free`, even if the source value has already been destroyed.
 - Use valid input layouts, distinct enum labels, representable decimals and finite civil times. Check infinities first. Validity writes require a writable mask of sufficient size. A missing read mask means all rows are valid.
 
-Conversions cover numeric and decimal reads, decimal integer strings, Boolean and UUID text, escaped blobs, bit strings, VARINT magnitudes, and finite timestamp precision and date/time extraction. Use matching getters outside these conversions. This subset excludes engine-dependent casts, general SQL literal parsing, named time zones, boxed MAP and UNION values, catalog registration, SQL execution and result sets.
+Conversions cover numeric and decimal reads, decimal integer strings, Boolean and UUID text, escaped blobs, bit strings, VARINT magnitudes, and finite timestamp precision and date/time extraction. Use matching getters outside these conversions. This subset excludes engine-dependent casts, general SQL literal parsing, named time zones, catalog registration, SQL execution and result sets.
 
 ## Structured values
 
 Pass the element type to `duckdb_create_list_value` or `duckdb_create_array_value`. Pass the complete STRUCT type and one value per field to `duckdb_create_struct_value`. The constructors copy the schema and convert copies of the inputs. Use `duckdb_create_null_value()` for SQL NULL. A null C handle is invalid. SQL NULL children retain their declared type.
 
 Use `duckdb_get_list_size`, `duckdb_get_list_child` and `duckdb_get_struct_child` to inspect values. Each returned child is independently owned and must be released with `duckdb_destroy_value`. The LIST getters do not accept ARRAY. Inspect ARRAY length through its logical type. `duckdb_get_varchar` formats nested values when their scalar children support text conversion.
+
+DuckDB 1.2.2 exposes MAP and UNION construction through typed casts in the C value API. For example, pass a VARCHAR containing `{first=1, second=NULL}` to `duckdb_create_list_value` with a MAP(VARCHAR, INTEGER) element type. Extract the map with `duckdb_get_list_child`. `duckdb_get_map_size` counts entries in input order. `duckdb_get_map_key` and `duckdb_get_map_value` return owned copies or a null handle for an invalid index. An SQL NULL entry returns a typed null value. Keys must be unique after conversion and cannot be SQL NULL.
+
+Collection text accepts brace-delimited key/value pairs, quoted tokens and nested MAP, LIST and fixed-size ARRAY text. UNION casts support matching member types and numeric widening with a unique preferred member. The public 1.2.2 C interface exposes no standalone UNION value constructor or tag getter. `tests/values.c` exercises both types through typed collections.
 
 For nested STRUCT inputs, use matching field names in the same order. Use matching decimal widths and scales. Unsupported conversions and invalid inputs return a null handle. `tests/structured_values.h` exercises these constructors and getters from `tests/values.c`.
 
