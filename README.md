@@ -50,6 +50,16 @@ LIST and MAP use `duckdb_list_entry` offsets and lengths. Reserve child capacity
 
 `tests/chunks.h` calls all 23 chunk, vector and string access APIs against DuckDB 1.2.2, native C99 and ZX. It exercises 2,048 rows and grows a LIST of STRUCTs containing ARRAY and VARCHAR fields to 2,081 elements. This interface builds local flat batches. It does not fetch SQL results or append to an engine.
 
+## Scalar function callbacks
+
+Create a `duckdb_scalar_function`, set its name, parameter and return types, and supply a C callback with `duckdb_scalar_function_set_function`. Add it to a `duckdb_scalar_function_set`. The set copies the signature and shares the callback and extra data as in DuckDB 1.2.2 `scalar_function-c.cpp`. Destroy the original function and parameter types independently. The extra-data destructor runs when the last owner releases the callback.
+
+The module-specific `ziran_duckdb_execute_scalar(set, input, &output, &error)` invokes a matching callback on a flat chunk. Pass an empty output slot. Destroy the returned single-column chunk with `duckdb_destroy_data_chunk` and release any error message with `duckdb_free`. The input stays caller-owned. The executor requires a unique matching signature, including fixed parameters, varargs or ANY. It performs no implicit SQL argument casts. Missing or ambiguous matches return `DuckDBError`.
+
+Callbacks set output validity for flat input, including rows with null arguments. An explicit SQLNULL column suppresses execution unless special handling is enabled. Volatile zero-argument functions retain individual row results. Local execution has no SQL catalog or optimizer. In `tests/values.c` only the reference build registers the same callbacks in an in-memory DuckDB database and executes SQL to check the portable results.
+
+## Examples and verification
+
 The six frontend examples call `dateDays`, `timeMicros`, `timestampDays` (safe integer microseconds), `hugeHigh` (signed upper limb as a number) and `rowValid` (one unsigned 32-bit word). Invalid temporal inputs return NaN. Use the C header for full-width values.
 
 From the SDK checkout run `modules/duckdb/tests/reference.sh /absolute/path/to/libduckdb` with the extracted [Linux x86-64 DuckDB 1.2.2 release](https://github.com/duckdb/duckdb/releases/download/v1.2.2/libduckdb-linux-amd64.zip). The test checks the loaded version, executes identical vectors against the reference library, native C99 with undefined-behavior checks and a ZX image, and compares their output.

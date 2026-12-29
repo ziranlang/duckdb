@@ -2554,4 +2554,377 @@ static inline duckdb_vector duckdb_struct_vector_get_child(duckdb_vector v, idx_
 static inline duckdb_vector duckdb_array_vector_get_child(duckdb_vector v) {
   return v && v->type->id == DUCKDB_TYPE_ARRAY ? v->children[0] : NULL;
 }
+
+/* Scalar function signatures are copied into overload sets. The executable
+ * and its extra data are shared until the last signature is destroyed. */
+typedef void (*duckdb_delete_callback_t)(void *data);
+
+typedef struct _duckdb_function_info {
+  void *extra;
+  bool failed;
+  char *error;
+} *duckdb_function_info;
+
+typedef void (*duckdb_scalar_function_t)(duckdb_function_info info,
+                                         duckdb_data_chunk input, duckdb_vector output);
+
+struct zd_scalar_body {
+  size_t refs;
+  duckdb_scalar_function_t execute;
+  void *extra;
+  duckdb_delete_callback_t destroy;
+};
+
+typedef struct _duckdb_scalar_function {
+  char *name;
+  duckdb_logical_type *parameters;
+  idx_t count;
+  duckdb_logical_type varargs, result;
+  bool special, volatile_function, failed;
+  struct zd_scalar_body *body;
+} *duckdb_scalar_function;
+
+typedef struct _duckdb_scalar_function_set {
+  char *name;
+  duckdb_scalar_function *functions;
+  idx_t count;
+} *duckdb_scalar_function_set;
+
+static inline duckdb_scalar_function duckdb_create_scalar_function(void) {
+  duckdb_scalar_function f = calloc(1, sizeof(struct _duckdb_scalar_function));
+  if (!f) {
+    return NULL;
+  }
+  f->body = calloc(1, sizeof(struct zd_scalar_body));
+  if (!f->body) {
+    free(f);
+    return NULL;
+  }
+  f->body->refs = 1;
+  return f;
+}
+
+static inline void duckdb_destroy_scalar_function(duckdb_scalar_function *function) {
+  if (!function || !*function) {
+    return;
+  }
+  duckdb_scalar_function f = *function;
+  *function = NULL;
+  for (idx_t i = 0; i < f->count; i++) {
+    duckdb_destroy_logical_type(&f->parameters[i]);
+  }
+  free(f->parameters);
+  free(f->name);
+  duckdb_destroy_logical_type(&f->varargs);
+  duckdb_destroy_logical_type(&f->result);
+  struct zd_scalar_body *body = f->body;
+  if (--body->refs == 0) {
+    if (body->extra && body->destroy) {
+      body->destroy(body->extra);
+    }
+    free(body);
+  }
+  free(f);
+}
+
+static inline void duckdb_scalar_function_set_name(duckdb_scalar_function f,
+                                                   const char *name) {
+  if (!f || !name) {
+    return;
+  }
+  char *copy = zd_copy(name, strlen(name));
+  if (!copy) {
+    f->failed = true;
+    return;
+  }
+  free(f->name);
+  f->name = copy;
+}
+
+static inline void zd_scalar_type(duckdb_scalar_function f, duckdb_logical_type *slot,
+                                  duckdb_logical_type t) {
+  if (!t) {
+    return;
+  }
+  duckdb_logical_type copy = zd_clone_type(t);
+  if (!copy) {
+    f->failed = true;
+    return;
+  }
+  duckdb_destroy_logical_type(slot);
+  *slot = copy;
+}
+
+static inline void duckdb_scalar_function_set_varargs(duckdb_scalar_function f,
+                                                      duckdb_logical_type t) {
+  if (f) {
+    zd_scalar_type(f, &f->varargs, t);
+  }
+}
+
+static inline void duckdb_scalar_function_set_return_type(duckdb_scalar_function f,
+                                                          duckdb_logical_type t) {
+  if (f) {
+    zd_scalar_type(f, &f->result, t);
+  }
+}
+
+static inline void duckdb_scalar_function_add_parameter(duckdb_scalar_function f,
+                                                        duckdb_logical_type t) {
+  if (!f || !t) {
+    return;
+  }
+  if (f->count >= SIZE_MAX / sizeof(duckdb_logical_type)) {
+    f->failed = true;
+    return;
+  }
+  duckdb_logical_type *p =
+      realloc(f->parameters, (f->count + 1) * sizeof(duckdb_logical_type));
+  if (!p) {
+    f->failed = true;
+    return;
+  }
+  f->parameters = p;
+  p[f->count] = NULL;
+  zd_scalar_type(f, &p[f->count], t);
+  if (p[f->count]) {
+    f->count++;
+  }
+}
+
+static inline void
+duckdb_scalar_function_set_special_handling(duckdb_scalar_function f) {
+  if (f) {
+    f->special = true;
+  }
+}
+
+static inline void duckdb_scalar_function_set_volatile(duckdb_scalar_function f) {
+  if (f) {
+    f->volatile_function = true;
+  }
+}
+
+static inline void
+duckdb_scalar_function_set_extra_info(duckdb_scalar_function f, void *extra,
+                                      duckdb_delete_callback_t destroy) {
+  if (f && extra) {
+    f->body->extra = extra;
+    f->body->destroy = destroy;
+  }
+}
+
+static inline void
+duckdb_scalar_function_set_function(duckdb_scalar_function f,
+                                    duckdb_scalar_function_t execute) {
+  if (f && execute) {
+    f->body->execute = execute;
+  }
+}
+
+static inline void *duckdb_scalar_function_get_extra_info(duckdb_function_info info) {
+  return info ? info->extra : NULL;
+}
+
+static inline void duckdb_scalar_function_set_error(duckdb_function_info info,
+                                                    const char *error) {
+  if (!info || !error) {
+    return;
+  }
+  char *message = zd_copy(error, strlen(error));
+  free(info->error);
+  info->error = message;
+  info->failed = true;
+}
+
+static inline duckdb_scalar_function_set
+duckdb_create_scalar_function_set(const char *name) {
+  if (!name || !*name) {
+    return NULL;
+  }
+  duckdb_scalar_function_set set =
+      calloc(1, sizeof(struct _duckdb_scalar_function_set));
+  if (!set) {
+    return NULL;
+  }
+  set->name = zd_copy(name, strlen(name));
+  if (!set->name) {
+    free(set);
+    return NULL;
+  }
+  return set;
+}
+
+static inline void
+duckdb_destroy_scalar_function_set(duckdb_scalar_function_set *functions) {
+  if (!functions || !*functions) {
+    return;
+  }
+  duckdb_scalar_function_set set = *functions;
+  *functions = NULL;
+  for (idx_t i = 0; i < set->count; i++) {
+    duckdb_destroy_scalar_function(&set->functions[i]);
+  }
+  free(set->functions);
+  free(set->name);
+  free(set);
+}
+
+static inline duckdb_state
+duckdb_add_scalar_function_to_set(duckdb_scalar_function_set set,
+                                  duckdb_scalar_function f) {
+  if (!set || !f || f->failed ||
+      set->count >= SIZE_MAX / sizeof(duckdb_scalar_function)) {
+    return DuckDBError;
+  }
+  duckdb_scalar_function copy = calloc(1, sizeof(struct _duckdb_scalar_function));
+  if (!copy) {
+    return DuckDBError;
+  }
+  copy->body = f->body;
+  copy->body->refs++;
+  copy->special = f->special;
+  copy->volatile_function = f->volatile_function;
+  duckdb_scalar_function_set_name(copy, f->name);
+  duckdb_scalar_function_set_varargs(copy, f->varargs);
+  duckdb_scalar_function_set_return_type(copy, f->result);
+  for (idx_t i = 0; i < f->count; i++) {
+    duckdb_scalar_function_add_parameter(copy, f->parameters[i]);
+  }
+  if (copy->failed) {
+    duckdb_destroy_scalar_function(&copy);
+    return DuckDBError;
+  }
+  duckdb_scalar_function *p =
+      realloc(set->functions, (set->count + 1) * sizeof(duckdb_scalar_function));
+  if (!p) {
+    duckdb_destroy_scalar_function(&copy);
+    return DuckDBError;
+  }
+  set->functions = p;
+  p[set->count++] = copy;
+  return DuckDBSuccess;
+}
+
+static inline bool zd_parameter_matches(duckdb_logical_type expected,
+                                        duckdb_logical_type actual) {
+  if (expected->id == DUCKDB_TYPE_ANY) {
+    return true;
+  }
+  if (expected->id != actual->id || expected->width != actual->width ||
+      expected->scale != actual->scale || expected->array_size != actual->array_size ||
+      expected->count != actual->count ||
+      expected->child_count != actual->child_count) {
+    return false;
+  }
+  for (idx_t i = 0; i < expected->count; i++) {
+    if (strcmp(expected->names[i], actual->names[i])) {
+      return false;
+    }
+  }
+  for (idx_t i = 0; i < expected->child_count; i++) {
+    if (!zd_parameter_matches(expected->children[i], actual->children[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static inline bool zd_accepts_chunk(duckdb_scalar_function f, duckdb_data_chunk input) {
+  if (input->count < f->count || (!f->varargs && input->count != f->count)) {
+    return false;
+  }
+  for (idx_t i = 0; i < input->count; i++) {
+    if (!zd_parameter_matches(i < f->count ? f->parameters[i] : f->varargs,
+                              input->columns[i]->type)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Module-local flat batch invocation. No SQL binder, implicit argument casts,
+ * constant folding or catalog registration. The caller owns the returned chunk
+ * and any error message. */
+static inline duckdb_state ziran_duckdb_execute_scalar(duckdb_scalar_function_set set,
+                                                       duckdb_data_chunk input,
+                                                       duckdb_data_chunk *output,
+                                                       char **error) {
+  if (error) {
+    *error = NULL;
+  }
+  if (!output) {
+    return DuckDBError;
+  }
+  *output = NULL;
+  if (!set || !input) {
+    return DuckDBError;
+  }
+  duckdb_scalar_function f = NULL;
+  for (idx_t i = 0; i < set->count; i++) {
+    duckdb_scalar_function candidate = set->functions[i];
+    if (!zd_accepts_chunk(candidate, input)) {
+      continue;
+    }
+    if (f) {
+      return DuckDBError;
+    }
+    f = candidate;
+  }
+  if (!f || !f->name || !*f->name || !f->body->execute ||
+      !zd_concrete_type(f->result)) {
+    return DuckDBError;
+  }
+  duckdb_data_chunk result = duckdb_create_data_chunk(&f->result, 1);
+  if (!result) {
+    return DuckDBError;
+  }
+  result->size = input->size;
+  duckdb_vector out = result->columns[0];
+  /* An explicit SQLNULL argument is a constant null, unlike a nullable
+   * flat column. Special handling lets the callback process that argument. */
+  if (!f->special) {
+    for (idx_t i = 0; i < input->count; i++) {
+      if (input->columns[i]->type->id != DUCKDB_TYPE_SQLNULL) {
+        continue;
+      }
+      duckdb_vector_ensure_validity_writable(out);
+      if (!out->validity) {
+        duckdb_destroy_data_chunk(&result);
+        return DuckDBError;
+      }
+      memset(out->validity, 0, zd_mask_words(input->size) * sizeof(uint64_t));
+      *output = result;
+      return DuckDBSuccess;
+    }
+  }
+  struct _duckdb_function_info info = {0};
+  info.extra = f->body->extra;
+  if (input->size) {
+    f->body->execute(&info, input, out);
+  }
+  if (info.failed) {
+    if (error) {
+      *error = info.error;
+    } else {
+      free(info.error);
+    }
+    duckdb_destroy_data_chunk(&result);
+    return DuckDBError;
+  }
+  /* Flat callbacks own the output validity mask. For a nonvolatile
+   * zero-argument function DuckDB materializes the first result as a constant. */
+  if (!input->count && !f->volatile_function && input->size > 1 && !out->child_count) {
+    size_t width = zd_stride(out->type);
+    bool valid = duckdb_validity_row_is_valid(out->validity, 0);
+    for (idx_t row = 1; row < input->size; row++) {
+      if (valid) {
+        memcpy((uint8_t *)out->data + row * width, out->data, width);
+      }
+      duckdb_validity_set_row_validity(out->validity, row, valid);
+    }
+  }
+  *output = result;
+  return DuckDBSuccess;
+}
 #endif

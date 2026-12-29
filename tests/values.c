@@ -207,6 +207,255 @@ static void maps_and_unions(void) {
   duckdb_destroy_value(&value);
 }
 
+/* The reference SQL binder and the local flat chunk executor run the same C
+ * function, including its extra-data lifetime and explicit failure path. */
+struct scalar_context {
+  int32_t bias;
+  int destroyed;
+};
+
+static void scalar_cleanup(void *data) {
+  struct scalar_context *ctx = data;
+  ctx->destroyed++;
+}
+
+static void add_columns(duckdb_function_info info, duckdb_data_chunk input,
+                        duckdb_vector output) {
+  struct scalar_context *ctx = duckdb_scalar_function_get_extra_info(info);
+  assert(ctx);
+  int32_t *out = duckdb_vector_get_data(output);
+  for (idx_t row = 0; row < duckdb_data_chunk_get_size(input); row++) {
+    int32_t total = ctx->bias;
+    for (idx_t i = 0; i < duckdb_data_chunk_get_column_count(input); i++) {
+      duckdb_vector column = duckdb_data_chunk_get_vector(input, i);
+      if (!duckdb_validity_row_is_valid(duckdb_vector_get_validity(column), row)) {
+        continue;
+      }
+      int32_t *values = duckdb_vector_get_data(column);
+      if (values[row] < 0) {
+        char message[] = "negative operand";
+        duckdb_scalar_function_set_error(info, message);
+        message[0] = 'X';
+        return;
+      }
+      total += values[row];
+    }
+    out[row] = total;
+  }
+}
+
+static void double_bigint(duckdb_function_info info, duckdb_data_chunk input,
+                          duckdb_vector output) {
+  assert(!duckdb_scalar_function_get_extra_info(info));
+  duckdb_vector source = duckdb_data_chunk_get_vector(input, 0);
+  int64_t *values = duckdb_vector_get_data(source),
+          *dest = duckdb_vector_get_data(output);
+  for (idx_t i = 0; i < duckdb_data_chunk_get_size(input); i++) {
+    dest[i] = duckdb_validity_row_is_valid(duckdb_vector_get_validity(source), i)
+                  ? values[i] * 2
+                  : 0;
+  }
+}
+
+static void row_numbers(duckdb_function_info info, duckdb_data_chunk input,
+                        duckdb_vector output) {
+  (void)info;
+  int32_t *rows = duckdb_vector_get_data(output);
+  for (idx_t i = 0; i < duckdb_data_chunk_get_size(input); i++) {
+    rows[i] = (int32_t)i + 1;
+  }
+}
+
+static void scalar_functions(void) {
+  struct scalar_context ctx = {5, 0};
+  duckdb_logical_type integer = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
+  duckdb_scalar_function f = duckdb_create_scalar_function();
+  assert(f);
+  duckdb_scalar_function_set_name(f, "client_total");
+  duckdb_scalar_function_add_parameter(f, integer);
+  duckdb_scalar_function_set_varargs(f, integer);
+  duckdb_scalar_function_set_return_type(f, integer);
+  duckdb_scalar_function_set_special_handling(f);
+  duckdb_scalar_function_set_volatile(f);
+  duckdb_scalar_function_set_extra_info(f, &ctx, scalar_cleanup);
+  duckdb_scalar_function_set_function(f, add_columns);
+  duckdb_destroy_logical_type(&integer);
+  assert(!duckdb_create_scalar_function_set(""));
+  duckdb_scalar_function_set set = duckdb_create_scalar_function_set("client_total");
+  assert(set);
+  assert(duckdb_add_scalar_function_to_set(NULL, f) == DuckDBError);
+  assert(duckdb_add_scalar_function_to_set(set, f) == DuckDBSuccess);
+  duckdb_destroy_scalar_function(&f);
+  assert(!f && !ctx.destroyed);
+  duckdb_logical_type bigint = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+  f = duckdb_create_scalar_function();
+  duckdb_scalar_function_set_name(f, "client_total");
+  duckdb_scalar_function_add_parameter(f, bigint);
+  duckdb_scalar_function_set_return_type(f, bigint);
+  duckdb_scalar_function_set_function(f, double_bigint);
+  assert(duckdb_add_scalar_function_to_set(set, f) == DuckDBSuccess);
+  duckdb_destroy_scalar_function(&f);
+  f = duckdb_create_scalar_function();
+  duckdb_scalar_function_set_name(f, "client_total");
+  integer = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
+  duckdb_scalar_function_set_return_type(f, integer);
+  duckdb_scalar_function_set_function(f, row_numbers);
+  duckdb_scalar_function_set_volatile(f);
+  assert(duckdb_add_scalar_function_to_set(set, f) == DuckDBSuccess);
+  duckdb_destroy_scalar_function(&f);
+  duckdb_destroy_logical_type(&integer);
+  duckdb_data_chunk result = NULL;
+#ifdef REFERENCE
+  duckdb_database db = NULL;
+  duckdb_connection con = NULL;
+  duckdb_result query;
+  assert(duckdb_open(NULL, &db) == DuckDBSuccess);
+  assert(duckdb_connect(db, &con) == DuckDBSuccess);
+  assert(duckdb_register_scalar_function_set(con, set) == DuckDBSuccess);
+  duckdb_destroy_scalar_function_set(&set);
+  assert(!ctx.destroyed);
+  assert(duckdb_query(con,
+                      "SELECT client_total(a,b,c) FROM (VALUES "
+                      "(1,2,3),(NULL,5,6),(7,8,NULL)) t(a,b,c)",
+                      &query) == DuckDBSuccess);
+  result = duckdb_result_get_chunk(query, 0);
+#else
+  integer = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
+  duckdb_logical_type types[] = {integer, integer, integer};
+  duckdb_data_chunk input = duckdb_create_data_chunk(types, 3);
+  duckdb_destroy_logical_type(&integer);
+  duckdb_data_chunk_set_size(input, 3);
+  for (idx_t col = 0; col < 3; col++) {
+    duckdb_vector v = duckdb_data_chunk_get_vector(input, col);
+    int32_t *p = duckdb_vector_get_data(v);
+    for (idx_t row = 0; row < 3; row++) {
+      p[row] = 3 * row + col + 1;
+    }
+    if (col != 1) {
+      duckdb_vector_ensure_validity_writable(v);
+      duckdb_validity_set_row_invalid(duckdb_vector_get_validity(v), col == 0 ? 1 : 2);
+    }
+  }
+  char *error = NULL;
+  assert(ziran_duckdb_execute_scalar(set, input, &result, &error) == DuckDBSuccess &&
+         !error);
+#endif
+  assert(duckdb_data_chunk_get_size(result) == 3);
+  int32_t *out = duckdb_vector_get_data(duckdb_data_chunk_get_vector(result, 0));
+  printf("callback %d %d %d\n", out[0], out[1], out[2]);
+  assert(out[0] == 11 && out[1] == 16 && out[2] == 20);
+  duckdb_destroy_data_chunk(&result);
+#ifdef REFERENCE
+  duckdb_destroy_result(&query);
+  assert(duckdb_query(con, "SELECT client_total(-1)", &query) == DuckDBError);
+  assert(strstr(duckdb_result_error(&query), "negative operand"));
+  duckdb_destroy_result(&query);
+  assert(duckdb_query(
+             con,
+             "SELECT client_total(a) FROM (VALUES (21::BIGINT),(NULL::BIGINT)) t(a)",
+             &query) == DuckDBSuccess);
+  result = duckdb_result_get_chunk(query, 0);
+#else
+  int32_t *first = duckdb_vector_get_data(duckdb_data_chunk_get_vector(input, 0));
+  first[0] = -1;
+  assert(ziran_duckdb_execute_scalar(set, input, &result, &error) == DuckDBError);
+  assert(!result && error && !strcmp(error, "negative operand"));
+  duckdb_free(error);
+  duckdb_destroy_data_chunk(&input);
+  input = duckdb_create_data_chunk(&bigint, 1);
+  duckdb_data_chunk_set_size(input, 2);
+  duckdb_vector src = duckdb_data_chunk_get_vector(input, 0);
+  int64_t *big = duckdb_vector_get_data(src);
+  big[0] = 21;
+  duckdb_vector_ensure_validity_writable(src);
+  duckdb_validity_set_row_invalid(duckdb_vector_get_validity(src), 1);
+  assert(ziran_duckdb_execute_scalar(set, input, &result, &error) == DuckDBSuccess &&
+         !error);
+  duckdb_destroy_data_chunk(&input);
+#endif
+  duckdb_destroy_logical_type(&bigint);
+  duckdb_vector doubled = duckdb_data_chunk_get_vector(result, 0);
+  int64_t *numbers = duckdb_vector_get_data(doubled);
+  assert(numbers[0] == 42);
+  printf("overload %lld %d\n", (long long)numbers[0],
+         duckdb_validity_row_is_valid(duckdb_vector_get_validity(doubled), 1));
+  duckdb_destroy_data_chunk(&result);
+#ifdef REFERENCE
+  duckdb_destroy_result(&query);
+  assert(duckdb_query(con, "SELECT client_total() FROM range(3)", &query) ==
+         DuckDBSuccess);
+  result = duckdb_result_get_chunk(query, 0);
+#else
+  input = duckdb_create_data_chunk(types, 0);
+  duckdb_data_chunk_set_size(input, 3);
+  assert(ziran_duckdb_execute_scalar(set, input, &result, &error) == DuckDBSuccess);
+  duckdb_destroy_data_chunk(&input);
+  duckdb_destroy_scalar_function_set(&set);
+#endif
+  out = duckdb_vector_get_data(duckdb_data_chunk_get_vector(result, 0));
+  assert(out[0] == 1 && out[1] == 2 && out[2] == 3);
+  printf("volatile %d %d %d\n", out[0], out[1], out[2]);
+  duckdb_destroy_data_chunk(&result);
+#ifdef REFERENCE
+  duckdb_destroy_result(&query);
+  duckdb_disconnect(&con);
+  duckdb_close(&db);
+#endif
+  assert(!set && ctx.destroyed == 1);
+  printf("callback cleanup %d\n", ctx.destroyed);
+}
+
+static void scalar_nulls(void) {
+  for (int special = 0; special <= 1; special++) {
+    duckdb_scalar_function f = duckdb_create_scalar_function();
+    duckdb_scalar_function_set set = duckdb_create_scalar_function_set("client_null");
+    duckdb_logical_type any = duckdb_create_logical_type(DUCKDB_TYPE_ANY),
+                        integer = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
+    duckdb_scalar_function_set_name(f, "client_null");
+    duckdb_scalar_function_add_parameter(f, any);
+    duckdb_scalar_function_set_return_type(f, integer);
+    duckdb_scalar_function_set_function(f, row_numbers);
+    if (special) {
+      duckdb_scalar_function_set_special_handling(f);
+    }
+    assert(duckdb_add_scalar_function_to_set(set, f) == DuckDBSuccess);
+    duckdb_destroy_scalar_function(&f);
+    duckdb_destroy_logical_type(&integer);
+    duckdb_destroy_logical_type(&any);
+    duckdb_data_chunk result = NULL;
+#ifdef REFERENCE
+    duckdb_database db = NULL;
+    duckdb_connection con = NULL;
+    duckdb_result query;
+    assert(duckdb_open(NULL, &db) == DuckDBSuccess);
+    assert(duckdb_connect(db, &con) == DuckDBSuccess);
+    assert(duckdb_register_scalar_function_set(con, set) == DuckDBSuccess);
+    assert(duckdb_query(con, "SELECT client_null(NULL)", &query) == DuckDBSuccess);
+    result = duckdb_result_get_chunk(query, 0);
+#else
+    duckdb_logical_type null_type = duckdb_create_logical_type(DUCKDB_TYPE_SQLNULL);
+    duckdb_data_chunk input = duckdb_create_data_chunk(&null_type, 1);
+    duckdb_destroy_logical_type(&null_type);
+    duckdb_data_chunk_set_size(input, 1);
+    duckdb_vector v = duckdb_data_chunk_get_vector(input, 0);
+    duckdb_vector_ensure_validity_writable(v);
+    duckdb_validity_set_row_invalid(duckdb_vector_get_validity(v), 0);
+    assert(ziran_duckdb_execute_scalar(set, input, &result, NULL) == DuckDBSuccess);
+    duckdb_destroy_data_chunk(&input);
+#endif
+    duckdb_vector out = duckdb_data_chunk_get_vector(result, 0);
+    assert(out &&
+           duckdb_validity_row_is_valid(duckdb_vector_get_validity(out), 0) == special);
+    duckdb_destroy_data_chunk(&result);
+    duckdb_destroy_scalar_function_set(&set);
+#ifdef REFERENCE
+    duckdb_destroy_result(&query);
+    duckdb_disconnect(&con);
+    duckdb_close(&db);
+#endif
+  }
+}
+
 int main(void) {
 #ifdef REFERENCE
   assert(strcmp(duckdb_library_version(), "v1.2.2") == 0);
@@ -224,6 +473,8 @@ int main(void) {
   structured_values();
   structured_casts();
   maps_and_unions();
+  scalar_functions();
+  scalar_nulls();
   CHECK_VALUE(date, duckdb_date, days);
   CHECK_VALUE(time, duckdb_time, micros);
   CHECK_VALUE(timestamp, duckdb_timestamp, micros);
