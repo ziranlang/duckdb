@@ -4,7 +4,7 @@
   "license": "BSD-3-Clause",
   "description": "DuckDB values, chunks, callbacks and result readers in C99, with databases, statements, appenders, functions and Arrow data on Linux.",
   "dependencies": {
-    "ziran/sql": "ca25b1386e5c78ae96978fb79e8333908d728886",
+    "ziran/sql": "bfde7093187cc783c95e44af201fceba46374eb2",
     "ziran/time": "877bc07a7693659942214881b757e405d991dcf8"
   },
   "entries": {
