@@ -646,7 +646,7 @@ static void op_append(int64_t *at) {
     return;
   }
   switch (at[1]) {
-#define APPEND(name, T)                                                                \
+#define APPEND(name, T, tag)                                                           \
   case ZD_APPEND_##name: {                                                             \
     T x;                                                                               \
     record_read(at[2], &x, sizeof x);                                                  \

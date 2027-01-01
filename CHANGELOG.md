@@ -1,5 +1,6 @@
 # Unreleased
 
+- Append rows, read texts and single values, and call SQL functions faster on ZX. Appended rows wait in the program until DuckDB gets many at once.
 - Use the shared SQL core. Real numbers have the same text as in DuckDB, also where two short texts are equally close.
 - Open DuckDB databases from ZX programs on Linux and run queries, prepared statements and streams with every column type.
 - Append rows, register functions, casts and tables, read query profiles and exchange Arrow data from ZX programs.

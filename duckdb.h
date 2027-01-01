@@ -2088,13 +2088,15 @@ static inline bool duckdb_string_is_inlined(duckdb_string_t s) {
 }
 
 static inline const char *duckdb_string_t_data(duckdb_string_t *s) {
-  return duckdb_string_is_inlined(*s) ? s->value.inlined.inlined : s->value.pointer.ptr;
+  return s->value.inlined.length <= 12 ? s->value.inlined.inlined
+                                       : s->value.pointer.ptr;
 }
 
 /* The heap is separate from writable string slots: clients can copy slots
  * between rows and retain earlier pointers until the chunk is reset. */
 struct zd_string_block {
   struct zd_string_block *next;
+  idx_t used, room; /* of the bytes that follow */
 };
 
 typedef struct _duckdb_vector {
@@ -2370,10 +2372,32 @@ static inline void duckdb_vector_ensure_validity_writable(duckdb_vector v) {
   }
 }
 
+/* Space for a text until the vector is cleared. */
+static inline char *zd_string_room(duckdb_vector v, idx_t size) {
+  enum { ZD_LEAST_ROOM = 512, ZD_MOST_ROOM = 65536 };
+
+  struct zd_string_block *block = v->strings;
+  if (!block || block->room - block->used < size) {
+    idx_t room = !block                           ? ZD_LEAST_ROOM
+                 : block->room < ZD_MOST_ROOM / 2 ? 2 * block->room
+                                                  : ZD_MOST_ROOM;
+    room = room < size ? size : room;
+    block = malloc(sizeof *block + room);
+    if (!block) {
+      return NULL;
+    }
+    *block = (struct zd_string_block){v->strings, 0, room};
+    v->strings = block;
+  }
+  char *to = (char *)(block + 1) + block->used;
+  block->used += size;
+  return to;
+}
+
 static inline void duckdb_vector_assign_string_element_len(duckdb_vector v, idx_t index,
                                                            const char *s, idx_t len) {
   if (!v || !zd_string_type(v->type->id) || index >= v->capacity || len > UINT32_MAX ||
-      len > SIZE_MAX - sizeof(struct zd_string_block) || (!s && len)) {
+      len > SIZE_MAX / 2 || (!s && len)) {
     return;
   }
   duckdb_string_t slot = {0};
@@ -2383,16 +2407,14 @@ static inline void duckdb_vector_assign_string_element_len(duckdb_vector v, idx_
       memcpy(slot.value.inlined.inlined, s, len);
     }
   } else {
-    struct zd_string_block *block = malloc(sizeof(struct zd_string_block) + len);
-    if (!block) {
+    char *to = zd_string_room(v, len);
+    if (!to) {
       return;
     }
-    block->next = v->strings;
-    v->strings = block;
     slot.value.pointer.length = len;
     memcpy(slot.value.pointer.prefix, s, 4);
-    slot.value.pointer.ptr = (char *)(block + 1);
-    memcpy(slot.value.pointer.ptr, s, len);
+    slot.value.pointer.ptr = to;
+    memcpy(to, s, len);
   }
   ((duckdb_string_t *)v->data)[index] = slot;
 }
@@ -3333,6 +3355,7 @@ static inline duckdb_state ziran_duckdb_execute_cast(ziran_duckdb_bound_cast bou
 /* A ZX image reaches the engine through its provider. */
 #if !__STDC_HOSTED__ && !defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
 #include "engine.h"
+#include "appender.h"
 #include "callbacks.h"
 #include "arrow.h"
 #endif

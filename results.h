@@ -109,9 +109,16 @@ typedef struct {
   void *internal_data;
 } duckdb_result;
 
+/* The values of a column for the functions that read single ones. */
+typedef struct {
+  void *data;
+  bool *mask;
+} zd_column_cells;
+
 typedef struct {
   zd_query_source source;
   bool legacy, chunks;
+  zd_column_cells *cells; /* of each column, once one is asked for */
 } zd_result;
 
 /* Adopt one materialized query from a provider. On success the source is
@@ -185,6 +192,7 @@ static inline void duckdb_destroy_result(duckdb_result *out) {
   zd_result *r = out->internal_data;
   if (r) {
     zd_release_source(&r->source);
+    free(r->cells);
     free(r);
   }
   memset(out, 0, sizeof(*out));
@@ -290,9 +298,8 @@ static inline bool zd_import_vector(duckdb_vector v, idx_t n, const void *data,
     duckdb_string_t s;
     memcpy(&s, (const char *)data + i * sizeof(s), sizeof(s));
     uint32_t len = duckdb_string_t_length(s);
-    struct zd_string_block *before = v->strings;
     duckdb_vector_assign_string_element_len(v, i, duckdb_string_t_data(&s), len);
-    if (len > 12 && before == v->strings) {
+    if (duckdb_string_t_length(((duckdb_string_t *)v->data)[i]) != len) {
       return false;
     }
   }
@@ -354,24 +361,35 @@ static inline duckdb_data_chunk duckdb_fetch_chunk(duckdb_result out) {
   return zd_fetch(out, 0, ZD_FETCH_NEXT);
 }
 
-static inline void *zd_legacy(duckdb_result *out, idx_t col, bool **mask) {
+static inline const zd_column_cells *zd_load_cells(zd_result *r, idx_t col) {
+  if (!r->cells) {
+    r->cells = calloc((size_t)r->source.columns, sizeof *r->cells);
+    if (!r->cells) {
+      return NULL;
+    }
+  }
+  r->legacy = true;
+  r->cells[col].data = r->source.legacy(r->source.handle, col, &r->cells[col].mask);
+  return &r->cells[col];
+}
+
+/* The source keeps the values of a column until the result ends. */
+static inline const zd_column_cells *zd_column(duckdb_result *out, idx_t col) {
   zd_result *r = zd_reader(out);
   if (!r || r->chunks || col >= r->source.columns) {
     return NULL;
   }
-  r->legacy = true;
-  return r->source.legacy(r->source.handle, col, mask);
+  return r->cells && r->cells[col].data ? &r->cells[col] : zd_load_cells(r, col);
 }
 
 static inline void *duckdb_column_data(duckdb_result *out, idx_t col) {
-  bool *mask = NULL;
-  return zd_legacy(out, col, &mask);
+  const zd_column_cells *c = zd_column(out, col);
+  return c ? c->data : NULL;
 }
 
 static inline bool *duckdb_nullmask_data(duckdb_result *out, idx_t col) {
-  bool *mask = NULL;
-  zd_legacy(out, col, &mask);
-  return mask;
+  const zd_column_cells *c = zd_column(out, col);
+  return c ? c->mask : NULL;
 }
 
 static inline bool duckdb_value_is_null(duckdb_result *out, idx_t col, idx_t row) {
@@ -380,9 +398,62 @@ static inline bool duckdb_value_is_null(duckdb_result *out, idx_t col, idx_t row
 }
 
 static inline void *zd_cells(duckdb_result *out, idx_t col, idx_t row) {
-  bool *mask = NULL;
-  void *p = zd_legacy(out, col, &mask);
-  return mask && row < duckdb_row_count(out) && !mask[row] ? p : NULL;
+  const zd_column_cells *c = zd_column(out, col);
+  return c && c->mask && row < duckdb_row_count(out) && !c->mask[row] ? c->data : NULL;
+}
+
+#define ZD_WHOLE_TYPES(X)                                                              \
+  X(TINYINT, int8_t)                                                                   \
+  X(SMALLINT, int16_t)                                                                 \
+  X(INTEGER, int32_t)                                                                  \
+  X(BIGINT, int64_t)                                                                   \
+  X(UTINYINT, uint8_t)                                                                 \
+  X(USMALLINT, uint16_t)                                                               \
+  X(UINTEGER, uint32_t)
+
+/* Read a number of DATA. Returns false if it is not whole, or too large. */
+static inline bool zd_load_whole(duckdb_type type, const void *data, idx_t row,
+                                 int64_t *value) {
+  switch (type) {
+#define ZD_LOAD_WHOLE(tag, T)                                                          \
+  case DUCKDB_TYPE_##tag:                                                              \
+    *value = ((const T *)data)[row];                                                   \
+    return true;
+    ZD_WHOLE_TYPES(ZD_LOAD_WHOLE)
+#undef ZD_LOAD_WHOLE
+  case DUCKDB_TYPE_UBIGINT:
+    *value = ((const int64_t *)data)[row];
+    return *value >= 0;
+  default:
+    return false;
+  }
+}
+
+/* Store it as a number of another type. Returns false if that loses anything. */
+static inline bool zd_store_whole(duckdb_type type, void *data, idx_t row,
+                                  int64_t value) {
+  switch (type) {
+#define ZD_STORE_WHOLE(tag, T)                                                         \
+  case DUCKDB_TYPE_##tag:                                                              \
+    ((T *)data)[row] = (T)value;                                                       \
+    return (int64_t)(T)value == value;
+    ZD_WHOLE_TYPES(ZD_STORE_WHOLE)
+#undef ZD_STORE_WHOLE
+  case DUCKDB_TYPE_UBIGINT:
+    ((int64_t *)data)[row] = value;
+    return value >= 0;
+  case DUCKDB_TYPE_DOUBLE:
+    ((double *)data)[row] = (double)value;
+    return true;
+  default:
+    return false;
+  }
+}
+
+static inline void zd_convert_cell(duckdb_result *out, idx_t col, idx_t row,
+                                   duckdb_type type, void *value) {
+  zd_query_source *s = &zd_reader(out)->source;
+  s->convert(s->handle, col, row, type, value);
 }
 
 /* Read matching physical types directly. SQL casts use the provider's cast
@@ -390,15 +461,18 @@ static inline void *zd_cells(duckdb_result *out, idx_t col, idx_t row) {
 #define ZD_RESULT_GETTER(name, T, tag)                                                 \
   static inline T duckdb_value_##name(duckdb_result *out, idx_t col, idx_t row) {      \
     T value;                                                                           \
-    memset(&value, 0, sizeof(value));                                                  \
     const void *data = zd_cells(out, col, row);                                        \
+    if (data && duckdb_column_type(out, col) == DUCKDB_TYPE_##tag) {                   \
+      return ((const T *)data)[row];                                                   \
+    }                                                                                  \
+    int64_t whole;                                                                     \
+    if (data && zd_load_whole(duckdb_column_type(out, col), data, row, &whole) &&      \
+        zd_store_whole(DUCKDB_TYPE_##tag, &value, 0, whole)) {                         \
+      return value;                                                                    \
+    }                                                                                  \
+    memset(&value, 0, sizeof(value));                                                  \
     if (data) {                                                                        \
-      if (duckdb_column_type(out, col) == DUCKDB_TYPE_##tag)                           \
-        memcpy(&value, (const char *)data + row * sizeof(T), sizeof(T));               \
-      else {                                                                           \
-        zd_query_source *s = &zd_reader(out)->source;                                  \
-        s->convert(s->handle, col, row, DUCKDB_TYPE_##tag, &value);                    \
-      }                                                                                \
+      zd_convert_cell(out, col, row, DUCKDB_TYPE_##tag, &value);                       \
     }                                                                                  \
     return value;                                                                      \
   }
@@ -447,24 +521,43 @@ static inline duckdb_string duckdb_value_string_internal(duckdb_result *out, idx
   return str;
 }
 
+/* A value of any type as text that the caller frees. */
+static inline char *zd_cell_text(duckdb_result *out, idx_t col, idx_t row,
+                                 idx_t *size) {
+  zd_query_source *s = &zd_reader(out)->source;
+  char *text = s->text(s->handle, col, row, size);
+  char *copy = text ? zd_copy(text, *size) : NULL;
+  if (text) {
+    s->free_text(text);
+  }
+  return copy;
+}
+
+static inline char *zd_value_text(duckdb_result *out, idx_t col, idx_t row,
+                                  idx_t *size) {
+  char **data = zd_cells(out, col, row);
+  if (!data) {
+    return NULL;
+  }
+  if (duckdb_column_type(out, col) != DUCKDB_TYPE_VARCHAR) {
+    return zd_cell_text(out, col, row, size);
+  }
+  *size = data[row] ? strlen(data[row]) : 0;
+  return data[row] ? zd_copy(data[row], *size) : NULL;
+}
+
 static inline duckdb_string duckdb_value_string(duckdb_result *out, idx_t col,
                                                 idx_t row) {
   duckdb_string str = {0};
-  if (zd_cells(out, col, row)) {
-    zd_query_source *s = &zd_reader(out)->source;
-    char *text = s->text(s->handle, col, row, &str.size);
-    if (text) {
-      str.data = zd_copy(text, str.size);
-      s->free_text(text);
-    }
-    if (!str.data) {
-      str.size = 0;
-    }
+  str.data = zd_value_text(out, col, row, &str.size);
+  if (!str.data) {
+    str.size = 0;
   }
   return str;
 }
 
 static inline char *duckdb_value_varchar(duckdb_result *out, idx_t col, idx_t row) {
-  return duckdb_value_string(out, col, row).data;
+  idx_t size;
+  return zd_value_text(out, col, row, &size);
 }
 #endif

@@ -208,25 +208,25 @@ enum {
   X(timestamp_tz, duckdb_timestamp)                                                    \
   X(interval, duckdb_interval)
 #define ZD_APPEND_TYPES(X)                                                             \
-  X(bool, bool)                                                                        \
-  X(int8, int8_t)                                                                      \
-  X(int16, int16_t)                                                                    \
-  X(int32, int32_t)                                                                    \
-  X(int64, int64_t)                                                                    \
-  X(hugeint, duckdb_hugeint)                                                           \
-  X(uint8, uint8_t)                                                                    \
-  X(uint16, uint16_t)                                                                  \
-  X(uint32, uint32_t)                                                                  \
-  X(uint64, uint64_t)                                                                  \
-  X(uhugeint, duckdb_uhugeint)                                                         \
-  X(float, float)                                                                      \
-  X(double, double)                                                                    \
-  X(date, duckdb_date)                                                                 \
-  X(time, duckdb_time)                                                                 \
-  X(timestamp, duckdb_timestamp)                                                       \
-  X(interval, duckdb_interval)
+  X(bool, bool, BOOLEAN)                                                               \
+  X(int8, int8_t, TINYINT)                                                             \
+  X(int16, int16_t, SMALLINT)                                                          \
+  X(int32, int32_t, INTEGER)                                                           \
+  X(int64, int64_t, BIGINT)                                                            \
+  X(hugeint, duckdb_hugeint, HUGEINT)                                                  \
+  X(uint8, uint8_t, UTINYINT)                                                          \
+  X(uint16, uint16_t, USMALLINT)                                                       \
+  X(uint32, uint32_t, UINTEGER)                                                        \
+  X(uint64, uint64_t, UBIGINT)                                                         \
+  X(uhugeint, duckdb_uhugeint, UHUGEINT)                                               \
+  X(float, float, FLOAT)                                                               \
+  X(double, double, DOUBLE)                                                            \
+  X(date, duckdb_date, DATE)                                                           \
+  X(time, duckdb_time, TIME)                                                           \
+  X(timestamp, duckdb_timestamp, TIMESTAMP)                                            \
+  X(interval, duckdb_interval, INTERVAL)
 #define ZD_BIND_ID(name, T) ZD_BIND_##name,
-#define ZD_APPEND_ID(name, T) ZD_APPEND_##name,
+#define ZD_APPEND_ID(name, T, tag) ZD_APPEND_##name,
 
 enum {
   ZD_BIND_TYPES(ZD_BIND_ID) ZD_BIND_NULL,
@@ -272,6 +272,11 @@ typedef struct {
 typedef struct {
   uint64_t type, data, validity, strings, children, child_count, capacity, list_size;
 } ZdVector;
+
+/* The texts of a vector follow this. */
+typedef struct {
+  uint64_t next, used, room;
+} ZdStrings;
 
 typedef struct {
   uint64_t columns, count, size;

@@ -470,7 +470,13 @@ static duckdb_value value_out(int64_t address) {
 
 /* ---- vectors ---- */
 
-static bool row_valid(const uint64_t *mask, idx_t row) {
+/* Texts of more than 12 bytes are outside their slots. */
+static inline uint32_t text_outside(const duckdb_string_t *s) {
+  uint32_t length = s->value.inlined.length;
+  return length > sizeof s->value.inlined.inlined ? length : 0;
+}
+
+static inline bool row_valid(const uint64_t *mask, idx_t row) {
   return !mask || (mask[row / 64] >> (row % 64) & 1);
 }
 
@@ -620,32 +626,35 @@ static void vector_in(int64_t address, idx_t to, duckdb_vector v, idx_t from,
     uint64_t heap = 0;
     duckdb_string_t *strings = (duckdb_string_t *)data + from;
     for (idx_t i = 0; i < count; ++i) {
-      if (row_valid(mask, from + i) && !duckdb_string_is_inlined(strings[i])) {
-        heap += duckdb_string_t_length(strings[i]);
+      if (row_valid(mask, from + i)) {
+        heap += text_outside(&strings[i]);
       }
     }
     uint32_t block = 0;
     if (heap) {
       vector_size(heap, 1);
-      block = record_alloc(ENGINE_POINTER + heap);
-      engine_store_pointer(block, (uint32_t)g.strings);
+      ZdStrings head = {g.strings, heap, heap};
+      block = record_alloc(sizeof head + heap);
+      engine_store(block, &head, sizeof head);
       g.strings = block;
-      block += ENGINE_POINTER;
+      block += sizeof head;
     }
     duckdb_string_t *slots =
         engine_bytes((int64_t)(g.data + to * width), count * width);
+    char *texts = engine_bytes(block, heap);
     for (idx_t i = 0; i < count; ++i) {
-      memset(&slots[i], 0, sizeof slots[i]);
       if (!row_valid(mask, from + i)) {
+        memset(&slots[i], 0, sizeof slots[i]);
         continue;
       }
       slots[i] = strings[i];
-      uint32_t length = duckdb_string_t_length(strings[i]);
-      if (!duckdb_string_is_inlined(strings[i])) {
+      uint32_t length = text_outside(&strings[i]);
+      if (length) {
         uint64_t pointer = block;
-        engine_store(block, duckdb_string_t_data(&strings[i]), length);
+        memcpy(texts, strings[i].value.pointer.ptr, length);
         memcpy(&slots[i].value.pointer.ptr, &pointer, sizeof pointer);
         block += length;
+        texts += length;
       }
     }
   } else if (width) {

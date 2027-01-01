@@ -12,15 +12,14 @@
 ZD_LAYOUT(type, struct _duckdb_logical_type, ZdType)
 ZD_LAYOUT(value, struct _duckdb_value, ZdValue)
 ZD_LAYOUT(vector, struct _duckdb_vector, ZdVector)
+ZD_LAYOUT(strings, struct zd_string_block, ZdStrings)
 ZD_LAYOUT(chunk, struct _duckdb_data_chunk, ZdChunk)
 ZD_LAYOUT(function, struct _duckdb_scalar_function, ZdFunction)
 ZD_LAYOUT(cast, struct _duckdb_cast_function, ZdCast)
 #undef ZD_LAYOUT
 
 /* AT has ZD_SLOTS slots. The first one returns the result. */
-static inline int64_t zd_engine(int op, int64_t *at) {
-  return zsql_native(zxv_native("duckdb.engine"), op, at);
-}
+#define zd_engine(op, at) zsql_native(zxv_native("duckdb.engine"), op, at)
 
 static inline duckdb_state zd_state(int op, int64_t *at) {
   return zd_engine(op, at) ? DuckDBError : DuckDBSuccess;
@@ -60,10 +59,6 @@ typedef struct _duckdb_extracted_statements {
 typedef struct _duckdb_pending_result {
   zd_object object;
 } *duckdb_pending_result;
-
-typedef struct _duckdb_appender {
-  zd_object object;
-} *duckdb_appender;
 
 typedef struct _duckdb_table_description {
   zd_object object;
@@ -598,140 +593,6 @@ static inline duckdb_state duckdb_execute_pending(duckdb_pending_result p,
   }
   memset(out, 0, sizeof(*out));
   return zd_query(ZD_QUERY_PENDING, p, NULL, out);
-}
-
-/* ---- appenders ---- */
-
-static inline duckdb_state duckdb_appender_create(duckdb_connection con,
-                                                  const char *schema, const char *table,
-                                                  duckdb_appender *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_APPENDER_CREATE,   ZSQL_ADDRESS(con),
-                          0, ZSQL_ADDRESS(schema), ZSQL_ADDRESS(table)};
-  return zd_create(ZD_OP_APPENDER, at, sizeof(struct _duckdb_appender), out)
-             ? DuckDBError
-             : DuckDBSuccess;
-}
-
-static inline duckdb_state duckdb_appender_create_ext(duckdb_connection con,
-                                                      const char *catalog,
-                                                      const char *schema,
-                                                      const char *table,
-                                                      duckdb_appender *out) {
-  int64_t at[ZD_SLOTS] = {0,
-                          ZD_APPENDER_CREATE,
-                          ZSQL_ADDRESS(con),
-                          ZSQL_ADDRESS(catalog),
-                          ZSQL_ADDRESS(schema),
-                          ZSQL_ADDRESS(table),
-                          1};
-  return zd_create(ZD_OP_APPENDER, at, sizeof(struct _duckdb_appender), out)
-             ? DuckDBError
-             : DuckDBSuccess;
-}
-
-static inline int64_t zd_appender(duckdb_appender a, int what, int64_t argument) {
-  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(a), what, argument};
-  return zd_engine(ZD_OP_APPENDER, at);
-}
-
-static inline duckdb_state zd_append_state(duckdb_appender a, int what,
-                                           int64_t argument) {
-  return zd_appender(a, what, argument) ? DuckDBError : DuckDBSuccess;
-}
-
-static inline idx_t duckdb_appender_column_count(duckdb_appender a) {
-  return (idx_t)zd_appender(a, ZD_APPENDER_COLUMNS, 0);
-}
-
-static inline duckdb_logical_type duckdb_appender_column_type(duckdb_appender a,
-                                                              idx_t col) {
-  return ZSQL_POINTER(duckdb_logical_type,
-                      zd_appender(a, ZD_APPENDER_COLUMN_TYPE, (int64_t)col));
-}
-
-static inline const char *duckdb_appender_error(duckdb_appender a) {
-  return zd_error(a, ZD_APPENDER);
-}
-
-static inline duckdb_state duckdb_appender_flush(duckdb_appender a) {
-  return zd_append_state(a, ZD_APPENDER_FLUSH, 0);
-}
-
-static inline duckdb_state duckdb_appender_close(duckdb_appender a) {
-  return zd_append_state(a, ZD_APPENDER_CLOSE, 0);
-}
-
-static inline duckdb_state duckdb_appender_destroy(duckdb_appender *a) {
-  return zd_close(a, ZD_APPENDER);
-}
-
-static inline duckdb_state duckdb_appender_add_column(duckdb_appender a,
-                                                      const char *name) {
-  return zd_append_state(a, ZD_APPENDER_ADD_COLUMN, ZSQL_ADDRESS(name));
-}
-
-static inline duckdb_state duckdb_appender_clear_columns(duckdb_appender a) {
-  return zd_append_state(a, ZD_APPENDER_CLEAR_COLUMNS, 0);
-}
-
-static inline duckdb_state duckdb_appender_begin_row(duckdb_appender a) {
-  return zd_append_state(a, ZD_APPENDER_BEGIN_ROW, 0);
-}
-
-static inline duckdb_state duckdb_appender_end_row(duckdb_appender a) {
-  return zd_append_state(a, ZD_APPENDER_END_ROW, 0);
-}
-
-static inline duckdb_state duckdb_append_default(duckdb_appender a) {
-  return zd_append_state(a, ZD_APPENDER_DEFAULT, 0);
-}
-
-static inline duckdb_state duckdb_append_default_to_chunk(duckdb_appender a,
-                                                          duckdb_data_chunk chunk,
-                                                          idx_t col, idx_t row) {
-  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(a), ZD_APPENDER_DEFAULT_TO_CHUNK,
-                          ZSQL_ADDRESS(chunk), (int64_t)col, (int64_t)row};
-  return zd_state(ZD_OP_APPENDER, at);
-}
-
-static inline duckdb_state duckdb_append_data_chunk(duckdb_appender a,
-                                                    duckdb_data_chunk chunk) {
-  return zd_append_state(a, ZD_APPENDER_CHUNK, ZSQL_ADDRESS(chunk));
-}
-
-static inline duckdb_state zd_append_cell(duckdb_appender a, int type, const void *data,
-                                          idx_t length) {
-  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(a), type, ZSQL_ADDRESS(data), (int64_t)length};
-  return zd_state(ZD_OP_APPEND, at);
-}
-
-#define ZD_APPEND(name, T)                                                             \
-  static inline duckdb_state duckdb_append_##name(duckdb_appender a, T value) {        \
-    return zd_append_cell(a, ZD_APPEND_##name, &value, 0);                             \
-  }
-ZD_APPEND_TYPES(ZD_APPEND)
-#undef ZD_APPEND
-
-static inline duckdb_state duckdb_append_null(duckdb_appender a) {
-  return zd_append_cell(a, ZD_APPEND_NULL, NULL, 0);
-}
-
-static inline duckdb_state duckdb_append_varchar(duckdb_appender a, const char *text) {
-  return zd_append_cell(a, ZD_APPEND_TEXT, text, 0);
-}
-
-static inline duckdb_state
-duckdb_append_varchar_length(duckdb_appender a, const char *text, idx_t length) {
-  return zd_append_cell(a, ZD_APPEND_TEXT_LENGTH, text, length);
-}
-
-static inline duckdb_state duckdb_append_blob(duckdb_appender a, const void *data,
-                                              idx_t length) {
-  return zd_append_cell(a, ZD_APPEND_BLOB, data, length);
-}
-
-static inline duckdb_state duckdb_append_value(duckdb_appender a, duckdb_value value) {
-  return zd_append_cell(a, ZD_APPEND_VALUE, value, 0);
 }
 
 /* ---- table descriptions ---- */
