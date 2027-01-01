@@ -19,7 +19,9 @@ ZD_LAYOUT(cast, struct _duckdb_cast_function, ZdCast)
 #undef ZD_LAYOUT
 
 /* AT has ZD_SLOTS slots. The first one returns the result. */
-#define zd_engine(op, at) zsql_native(zxv_native("duckdb.engine"), op, at)
+static inline int64_t zd_engine(int op, int64_t *at) {
+  return zsql_native(zxv_native("duckdb.engine"), op, at);
+}
 
 static inline duckdb_state zd_state(int op, int64_t *at) {
   return zd_engine(op, at) ? DuckDBError : DuckDBSuccess;
