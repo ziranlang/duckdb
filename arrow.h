@@ -112,7 +112,7 @@ static inline void zd_array_own(struct zd_arrow_array *a) {
 
 static inline duckdb_state duckdb_query_arrow(duckdb_connection con, const char *sql,
                                               duckdb_arrow *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_ARROW_SQL, ZD_AT(con), ZD_AT(sql)};
+  int64_t at[ZD_SLOTS] = {0, ZD_ARROW_SQL, ZSQL_ADDRESS(con), ZSQL_ADDRESS(sql)};
   return zd_create(ZD_OP_ARROW_QUERY, at, sizeof(struct _duckdb_arrow), out)
              ? DuckDBError
              : DuckDBSuccess;
@@ -120,14 +120,14 @@ static inline duckdb_state duckdb_query_arrow(duckdb_connection con, const char 
 
 static inline duckdb_state duckdb_execute_prepared_arrow(duckdb_prepared_statement s,
                                                          duckdb_arrow *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_ARROW_PREPARED, ZD_AT(s)};
+  int64_t at[ZD_SLOTS] = {0, ZD_ARROW_PREPARED, ZSQL_ADDRESS(s)};
   return zd_create(ZD_OP_ARROW_QUERY, at, sizeof(struct _duckdb_arrow), out)
              ? DuckDBError
              : DuckDBSuccess;
 }
 
 static inline idx_t zd_arrow_count(duckdb_arrow result, int what) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(result), what};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(result), what};
   return (idx_t)zd_engine(ZD_OP_ARROW_QUERY, at);
 }
 
@@ -161,7 +161,7 @@ static inline duckdb_state zd_export_schema(void *source, int what,
   if (!s) {
     return DuckDBError;
   }
-  int64_t at[ZD_SLOTS] = {ZD_AT(source), what, ZD_AT(s)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(source), what, ZSQL_ADDRESS(s)};
   duckdb_state state = zd_state(ZD_OP_ARROW_EXPORT, at);
   if (at[1]) {
     zd_schema_own(s);
@@ -190,7 +190,8 @@ static inline duckdb_state zd_export_array(void *source, int what,
   if (!a) {
     return out ? DuckDBError : DuckDBSuccess;
   }
-  int64_t at[ZD_SLOTS] = {ZD_AT(source), what, ZD_AT(a), ZD_AT(chunk)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(source), what, ZSQL_ADDRESS(a),
+                          ZSQL_ADDRESS(chunk)};
   duckdb_state state = zd_state(ZD_OP_ARROW_EXPORT, at);
   if (at[1]) {
     zd_array_own(a);
@@ -216,27 +217,27 @@ static inline void duckdb_result_arrow_array(duckdb_result result,
 /* ---- views of the program's streams ---- */
 
 static void zd_stream_run(double address) {
-  int64_t *at = ZD_POINTER(int64_t *, address);
-  zd_call *c = ZD_POINTER(zd_call *, at[0]);
+  int64_t *at = ZSQL_POINTER(int64_t *, address);
+  zd_call *c = ZSQL_POINTER(zd_call *, at[0]);
   struct zd_arrow_stream *stream = c->data;
   int64_t put[ZD_SLOTS] = {at[2]};
   if (at[1] == ZD_STREAM_SCHEMA) {
     struct zd_arrow_schema schema = {0};
     at[3] = stream->get_schema(stream, &schema);
     if (!at[3]) {
-      put[1] = ZD_AT(&schema);
+      put[1] = ZSQL_ADDRESS(&schema);
       zd_engine(ZD_OP_ARROW_PUT, put);
     }
   } else if (at[1] == ZD_STREAM_NEXT) {
     struct zd_arrow_array array = {0};
     at[3] = stream->get_next(stream, &array);
     if (!at[3] && array.release) {
-      put[1] = ZD_AT(&array);
+      put[1] = ZSQL_ADDRESS(&array);
       zd_engine(ZD_OP_ARROW_PUT, put);
       array.release(&array);
     }
   } else if (at[1] == ZD_STREAM_ERROR) {
-    put[1] = ZD_AT(stream->get_last_error(stream));
+    put[1] = ZSQL_ADDRESS(stream->get_last_error(stream));
     zd_engine(ZD_OP_ARROW_PUT, put);
   } else {
     free(c);
@@ -250,7 +251,7 @@ static inline duckdb_state duckdb_arrow_scan(duckdb_connection con, const char *
   if (!c) {
     return DuckDBError;
   }
-  int64_t at[ZD_SLOTS] = {ZD_AT(con), ZD_AT(name), ZD_AT(c)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(con), ZSQL_ADDRESS(name), ZSQL_ADDRESS(c)};
   return zd_state(ZD_OP_ARROW_SCAN, at);
 }
 

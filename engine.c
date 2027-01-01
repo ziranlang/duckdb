@@ -7,7 +7,8 @@
 #include <stdio.h>
 
 #define BRIDGE_LIBRARY "DuckDB"
-#include "bridge.h"
+#include "../sql/buffer.h"
+#include "../sql/objects.h"
 #include "records_provider.h"
 #include "callback_provider.h"
 #include "arrow_provider.h"
@@ -786,20 +787,11 @@ static ZxValue engine_native(ZxRuntime *r, ZxValue self, const ZxValue *args,
   static void (*const operations[])(int64_t *) = {ZD_OPERATIONS(ENGINE_ENTRY)};
 #undef ENGINE_ENTRY
   (void)self;
-  if (count != 2 || args[0].type != ZX_NUMBER || !(args[0].number >= 0) ||
-      args[0].number >= ZD_OP_COUNT || args[1].type != ZX_NUMBER ||
-      !(args[1].number > 0 && args[1].number <= UINT32_MAX)) {
-    zx_throw(r, zx_utf8(r, "duckdb.engine: unknown operation"));
-  }
-  uint32_t address = (uint32_t)args[1].number;
   int64_t at[ZD_SLOTS];
   EngineFrame f;
-  engine_enter(r, &f);
-  memcpy(at, engine_bytes(address, sizeof at), sizeof at);
-  operations[(int)args[0].number](at);
-  engine_store(address, at, sizeof at);
-  engine_leave(&f);
-  return zx_void();
+  int operation = engine_begin(&f, r, args, count, ZD_OP_COUNT, at, sizeof at);
+  operations[operation](at);
+  return engine_end(&f, args, at, sizeof at);
 }
 
 void zx_duckdb_register(ZxRuntime *r, void *platform) {

@@ -658,24 +658,18 @@ static duckdb_state stream_view(duckdb_connection con, const char *name,
                                 ArrowProxy *p) {
   char scan[40];
   snprintf(scan, sizeof scan, "ziran_arrow_%d", p->number);
-  size_t length = strlen(name), used = 0;
-  char *quoted = malloc(length * 2 + 1), *sql = malloc(length * 2 + 200);
+  ZsqlBuffer text = {0};
+  zsql_put_text(&text, "CREATE OR REPLACE VIEW ");
+  zsql_put_quoted(&text, name, strlen(name), '"');
+  zsql_put_text(&text, " AS WITH a AS MATERIALIZED (FROM ");
+  zsql_put_text(&text, scan);
+  zsql_put_text(&text, ") FROM a");
+  char *sql = zsql_take_text(&text);
   duckdb_state state = DuckDBError;
-  if (quoted && sql &&
+  if (sql &&
       duckdb_arrow_scan(con, scan, (duckdb_arrow_stream)&p->stream) == DuckDBSuccess) {
-    for (size_t i = 0; i < length; ++i) {
-      if (name[i] == '"') {
-        quoted[used++] = '"';
-      }
-      quoted[used++] = name[i];
-    }
-    quoted[used] = 0;
-    sprintf(sql,
-            "CREATE OR REPLACE VIEW \"%s\" AS WITH a AS MATERIALIZED (FROM %s) FROM a",
-            quoted, scan);
     state = duckdb_query(con, sql, NULL);
   }
-  free(quoted);
   free(sql);
   return state;
 }

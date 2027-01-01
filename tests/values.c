@@ -721,7 +721,29 @@ static void aggregate_functions(void) {
   }
 }
 
+/* Real numbers with the fewest digits. Some have two shorter texts that are equally
+ * close, or one halfway to the next number, and then have all digits. */
+static void real_texts(void) {
+  const float floats[] = {
+      0.1f,      3.14f,     1e10f,         16777216,    1e-45f,       0x1p-96f,
+      0x1p+87f,  0x1p-12f,  1870182.2f,    4169223.25f, 175653808,    157559648,
+      203690928, 108036256, 6749024256.0f, 34288001024, 3.4028235e38f};
+  const double doubles[] = {0.1,     1.0 / 3, 1e15, 1e16,      123456789012345678.0,
+                            0.0001,  0.00001, -0.0, 0x1p-1017, 0x1p-921,
+                            5e-324,  1e100,   -2.5, 1e22,      1.7976931348623157e308,
+                            2.5e-300};
+  for (int i = 0; i < 33; i++) {
+    duckdb_value value =
+        i < 17 ? duckdb_create_float(floats[i]) : duckdb_create_double(doubles[i - 17]);
+    char *text = duckdb_get_varchar(value);
+    printf("%s\n", text);
+    duckdb_free(text);
+    duckdb_destroy_value(&value);
+  }
+}
+
 int main(void) {
+  real_texts();
 #ifdef REFERENCE
   assert(strcmp(duckdb_library_version(), "v1.2.2") == 0);
 #endif

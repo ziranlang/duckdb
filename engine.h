@@ -3,7 +3,7 @@
 
 /* Databases, statements, appenders, profiles and tasks of the real engine. Included
  * by duckdb.h in a ZX image, after the values and the result reader. */
-#include <zx.h>
+#include "../sql/call.h"
 #include "engine_ops.h"
 
 /* The provider reads and writes these records in place. */
@@ -17,14 +17,9 @@ ZD_LAYOUT(function, struct _duckdb_scalar_function, ZdFunction)
 ZD_LAYOUT(cast, struct _duckdb_cast_function, ZdCast)
 #undef ZD_LAYOUT
 
-#define ZD_AT(p) ((int64_t)(uintptr_t)(p))
-#define ZD_POINTER(type, slot) ((type)(uintptr_t)(slot))
-
 /* AT has ZD_SLOTS slots. The first one returns the result. */
 static inline int64_t zd_engine(int op, int64_t *at) {
-  zx_value args[2] = {zxv_number(op), zxv_number((double)(uintptr_t)at)};
-  zxv_call(zxv_native("duckdb.engine"), zxv_array_from(args, 2));
-  return at[0];
+  return zsql_native(zxv_native("duckdb.engine"), op, at);
 }
 
 static inline duckdb_state zd_state(int op, int64_t *at) {
@@ -99,7 +94,7 @@ static inline int64_t zd_create(int op, int64_t *at, size_t size, void *out) {
   if (!o) {
     return DuckDBError;
   }
-  at[0] = ZD_AT(o);
+  at[0] = ZSQL_ADDRESS(o);
   zd_engine(op, at);
   if (at[1]) {
     *(zd_object **)out = o;
@@ -115,7 +110,7 @@ static inline duckdb_state zd_close(void *slot, int kind) {
   if (!o) {
     return DuckDBError;
   }
-  int64_t at[ZD_SLOTS] = {ZD_AT(o), kind};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(o), kind};
   duckdb_state state = zd_state(ZD_OP_CLOSE, at);
   free(o->text);
   free(o);
@@ -129,18 +124,18 @@ static inline const char *zd_error(void *handle, int kind) {
   if (!o) {
     return NULL;
   }
-  int64_t at[ZD_SLOTS] = {ZD_AT(o), kind};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(o), kind};
   zd_engine(ZD_OP_TEXT, at);
   free(o->text);
-  o->text = ZD_POINTER(char *, at[0]);
+  o->text = ZSQL_POINTER(char *, at[0]);
   return o->text;
 }
 
 /* Text that the caller frees. */
 static inline char *zd_name(void *handle, int kind, int64_t index) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(handle), kind, index};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(handle), kind, index};
   zd_engine(ZD_OP_TEXT, at);
-  return ZD_POINTER(char *, at[0]);
+  return ZSQL_POINTER(char *, at[0]);
 }
 
 /* ---- databases and connections ---- */
@@ -148,9 +143,10 @@ static inline char *zd_name(void *handle, int kind, int64_t index) {
 static inline duckdb_state zd_open(int how, const char *path, duckdb_config config,
                                    duckdb_instance_cache cache, duckdb_database *out,
                                    char **error) {
-  int64_t at[ZD_SLOTS] = {0, how, ZD_AT(path), ZD_AT(config), ZD_AT(cache)};
+  int64_t at[ZD_SLOTS] = {0, how, ZSQL_ADDRESS(path), ZSQL_ADDRESS(config),
+                          ZSQL_ADDRESS(cache)};
   int64_t state = zd_create(ZD_OP_OPEN, at, sizeof(struct _duckdb_database), out);
-  char *text = out ? ZD_POINTER(char *, at[2]) : NULL;
+  char *text = out ? ZSQL_POINTER(char *, at[2]) : NULL;
   if (error && text) {
     *error = text;
   } else {
@@ -192,19 +188,19 @@ static inline void duckdb_destroy_instance_cache(duckdb_instance_cache *cache) {
 }
 
 static inline duckdb_state duckdb_connect(duckdb_database db, duckdb_connection *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_AT(db)};
+  int64_t at[ZD_SLOTS] = {0, ZSQL_ADDRESS(db)};
   return zd_create(ZD_OP_CONNECT, at, sizeof(struct _duckdb_connection), out)
              ? DuckDBError
              : DuckDBSuccess;
 }
 
 static inline void duckdb_interrupt(duckdb_connection con) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(con), ZD_CONNECTION_INTERRUPT};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(con), ZD_CONNECTION_INTERRUPT};
   zd_engine(ZD_OP_CONNECTION, at);
 }
 
 static inline duckdb_query_progress_type duckdb_query_progress(duckdb_connection con) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(con), ZD_CONNECTION_PROGRESS};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(con), ZD_CONNECTION_PROGRESS};
   duckdb_query_progress_type p;
   zd_engine(ZD_OP_CONNECTION, at);
   memcpy(&p.percentage, &at[0], sizeof p.percentage);
@@ -214,7 +210,7 @@ static inline duckdb_query_progress_type duckdb_query_progress(duckdb_connection
 }
 
 static inline bool duckdb_execution_is_finished(duckdb_connection con) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(con), ZD_CONNECTION_FINISHED};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(con), ZD_CONNECTION_FINISHED};
   return zd_engine(ZD_OP_CONNECTION, at) != 0;
 }
 
@@ -226,7 +222,7 @@ static inline const char *duckdb_library_version(void) {
   if (!version) {
     int64_t at[ZD_SLOTS] = {0, ZD_CONFIG_VERSION};
     zd_engine(ZD_OP_CONFIG, at);
-    version = ZD_POINTER(char *, at[0]);
+    version = ZSQL_POINTER(char *, at[0]);
   }
   return version;
 }
@@ -255,8 +251,8 @@ static inline duckdb_state duckdb_get_config_flag(size_t index, const char **nam
     if (zd_engine(ZD_OP_CONFIG, at)) {
       return DuckDBError;
     }
-    known[2 * index] = ZD_POINTER(char *, at[1]);
-    known[2 * index + 1] = ZD_POINTER(char *, at[2]);
+    known[2 * index] = ZSQL_POINTER(char *, at[1]);
+    known[2 * index + 1] = ZSQL_POINTER(char *, at[2]);
   }
   if (!known || index >= count) {
     return DuckDBError;
@@ -272,7 +268,8 @@ static inline duckdb_state duckdb_get_config_flag(size_t index, const char **nam
 
 static inline duckdb_state duckdb_set_config(duckdb_config config, const char *name,
                                              const char *option) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(config), ZD_CONFIG_SET, ZD_AT(name), ZD_AT(option)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(config), ZD_CONFIG_SET, ZSQL_ADDRESS(name),
+                          ZSQL_ADDRESS(option)};
   return zd_state(ZD_OP_CONFIG, at);
 }
 
@@ -309,18 +306,18 @@ static void zd_result_destroy(void *handle) {
 }
 
 static void *zd_result_fetch(void *handle, uint64_t index, int how) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(handle), how, (int64_t)index};
-  return ZD_POINTER(void *, zd_engine(ZD_OP_FETCH, at));
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(handle), how, (int64_t)index};
+  return ZSQL_POINTER(void *, zd_engine(ZD_OP_FETCH, at));
 }
 
 static void *zd_result_cells(void *handle, uint64_t col, bool **mask) {
   zd_engine_result *r = handle;
   zd_cell_array *c = &r->cells[col];
   if (!c->read) {
-    int64_t at[ZD_SLOTS] = {ZD_AT(r), (int64_t)col};
+    int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(r), (int64_t)col};
     zd_engine(ZD_OP_CELLS, at);
-    c->data = ZD_POINTER(void *, at[0]);
-    c->mask = ZD_POINTER(bool *, at[1]);
+    c->data = ZSQL_POINTER(void *, at[0]);
+    c->mask = ZSQL_POINTER(bool *, at[1]);
     c->read = true;
   }
   *mask = c->mask;
@@ -329,16 +326,17 @@ static void *zd_result_cells(void *handle, uint64_t col, bool **mask) {
 
 static void zd_result_convert(void *handle, uint64_t col, uint64_t row, int type,
                               void *out) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(handle), (int64_t)col, (int64_t)row, type, ZD_AT(out)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(handle), (int64_t)col, (int64_t)row, type,
+                          ZSQL_ADDRESS(out)};
   zd_engine(ZD_OP_CONVERT, at);
 }
 
 static char *zd_result_text(void *handle, uint64_t col, uint64_t row,
                             uint64_t *length) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(handle), (int64_t)col, (int64_t)row};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(handle), (int64_t)col, (int64_t)row};
   zd_engine(ZD_OP_CONVERT, at);
   *length = at[0] ? (uint64_t)at[1] : 0;
-  return ZD_POINTER(char *, at[0]);
+  return ZSQL_POINTER(char *, at[0]);
 }
 
 static void zd_result_free(void *text) {
@@ -352,7 +350,8 @@ static inline duckdb_state zd_query(int what, void *source, const char *sql,
   if (out && !r) {
     return DuckDBError;
   }
-  int64_t at[ZD_SLOTS] = {ZD_AT(r), what, ZD_AT(source), ZD_AT(sql)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(r), what, ZSQL_ADDRESS(source),
+                          ZSQL_ADDRESS(sql)};
   duckdb_state state = zd_state(ZD_OP_QUERY, at);
   if (!at[1]) {
     free(r);
@@ -361,7 +360,7 @@ static inline duckdb_state zd_query(int what, void *source, const char *sql,
   zd_query_source s = {0};
   s.handle = r;
   s.destroy = zd_result_destroy;
-  s.error = r->object.text = ZD_POINTER(char *, at[8]);
+  s.error = r->object.text = ZSQL_POINTER(char *, at[8]);
   s.error_type = (int)at[7];
   s.rows = (uint64_t)at[3];
   s.changed = (uint64_t)at[4];
@@ -378,10 +377,10 @@ static inline duckdb_state zd_query(int what, void *source, const char *sql,
   s.schema = calloc(columns + 1, sizeof(zd_source_column));
   r->cells = calloc(columns + 1, sizeof(zd_cell_array));
   for (idx_t i = 0; s.schema && r->cells && i < columns; i++) {
-    int64_t of[ZD_SLOTS] = {ZD_AT(r), (int64_t)i};
+    int64_t of[ZD_SLOTS] = {ZSQL_ADDRESS(r), (int64_t)i};
     zd_engine(ZD_OP_COLUMN, of);
-    s.schema[i].name = ZD_POINTER(const char *, of[0]);
-    s.schema[i].logical = ZD_POINTER(duckdb_logical_type, of[1]);
+    s.schema[i].name = ZSQL_POINTER(const char *, of[0]);
+    s.schema[i].logical = ZSQL_POINTER(duckdb_logical_type, of[1]);
     s.schema[i].type = (int)of[2];
     s.schema[i].width = (uint8_t)of[3];
     s.schema[i].scale = (uint8_t)of[4];
@@ -408,7 +407,7 @@ static inline duckdb_data_chunk duckdb_stream_fetch_chunk(duckdb_result out) {
 
 static inline duckdb_state duckdb_prepare(duckdb_connection con, const char *sql,
                                           duckdb_prepared_statement *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_PREPARE_SQL, ZD_AT(con), ZD_AT(sql)};
+  int64_t at[ZD_SLOTS] = {0, ZD_PREPARE_SQL, ZSQL_ADDRESS(con), ZSQL_ADDRESS(sql)};
   return zd_create(ZD_OP_PREPARE, at, sizeof(struct _duckdb_prepared_statement), out)
              ? DuckDBError
              : DuckDBSuccess;
@@ -424,7 +423,7 @@ static inline const char *duckdb_prepare_error(duckdb_prepared_statement s) {
 
 static inline int64_t zd_statement(duckdb_prepared_statement s, int what,
                                    int64_t index) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(s), what, index};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(s), what, index};
   return zd_engine(ZD_OP_STATEMENT, at);
 }
 
@@ -444,7 +443,7 @@ static inline duckdb_type duckdb_param_type(duckdb_prepared_statement s, idx_t i
 
 static inline duckdb_logical_type duckdb_param_logical_type(duckdb_prepared_statement s,
                                                             idx_t index) {
-  return ZD_POINTER(
+  return ZSQL_POINTER(
       duckdb_logical_type,
       zd_statement(s, ZD_STATEMENT_PARAMETER_LOGICAL_TYPE, (int64_t)index));
 }
@@ -460,7 +459,8 @@ duckdb_prepared_statement_type(duckdb_prepared_statement s) {
 
 static inline duckdb_state duckdb_bind_parameter_index(duckdb_prepared_statement s,
                                                        idx_t *index, const char *name) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(s), ZD_STATEMENT_PARAMETER_INDEX, ZD_AT(name)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(s), ZD_STATEMENT_PARAMETER_INDEX,
+                          ZSQL_ADDRESS(name)};
   duckdb_state state = zd_state(ZD_OP_STATEMENT, at);
   if (state == DuckDBSuccess && index) {
     *index = (idx_t)at[1];
@@ -470,7 +470,8 @@ static inline duckdb_state duckdb_bind_parameter_index(duckdb_prepared_statement
 
 static inline duckdb_state zd_bind(duckdb_prepared_statement s, int type, idx_t index,
                                    const void *data, idx_t length) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(s), type, (int64_t)index, ZD_AT(data), (int64_t)length};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(s), type, (int64_t)index, ZSQL_ADDRESS(data),
+                          (int64_t)length};
   return zd_state(ZD_OP_BIND, at);
 }
 
@@ -519,7 +520,7 @@ duckdb_execute_prepared_streaming(duckdb_prepared_statement s, duckdb_result *ou
 
 static inline idx_t duckdb_extract_statements(duckdb_connection con, const char *sql,
                                               duckdb_extracted_statements *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_PREPARE_EXTRACT, ZD_AT(con), ZD_AT(sql)};
+  int64_t at[ZD_SLOTS] = {0, ZD_PREPARE_EXTRACT, ZSQL_ADDRESS(con), ZSQL_ADDRESS(sql)};
   int64_t count =
       zd_create(ZD_OP_PREPARE, at, sizeof(struct _duckdb_extracted_statements), out);
   return out ? (idx_t)count : 0;
@@ -528,7 +529,7 @@ static inline idx_t duckdb_extract_statements(duckdb_connection con, const char 
 static inline duckdb_state
 duckdb_prepare_extracted_statement(duckdb_connection con, duckdb_extracted_statements e,
                                    idx_t index, duckdb_prepared_statement *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_PREPARE_EXTRACTED, ZD_AT(con), ZD_AT(e),
+  int64_t at[ZD_SLOTS] = {0, ZD_PREPARE_EXTRACTED, ZSQL_ADDRESS(con), ZSQL_ADDRESS(e),
                           (int64_t)index};
   return zd_create(ZD_OP_PREPARE, at, sizeof(struct _duckdb_prepared_statement), out)
              ? DuckDBError
@@ -548,7 +549,7 @@ static inline void duckdb_destroy_extracted(duckdb_extracted_statements *e) {
 
 static inline duckdb_state zd_pending(duckdb_prepared_statement s, bool streaming,
                                       duckdb_pending_result *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_PENDING_START, ZD_AT(s), streaming};
+  int64_t at[ZD_SLOTS] = {0, ZD_PENDING_START, ZSQL_ADDRESS(s), streaming};
   return zd_create(ZD_OP_PENDING, at, sizeof(struct _duckdb_pending_result), out)
              ? DuckDBError
              : DuckDBSuccess;
@@ -575,13 +576,13 @@ static inline const char *duckdb_pending_error(duckdb_pending_result p) {
 
 static inline duckdb_pending_state
 duckdb_pending_execute_task(duckdb_pending_result p) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(p), ZD_PENDING_EXECUTE};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(p), ZD_PENDING_EXECUTE};
   return (duckdb_pending_state)zd_engine(ZD_OP_PENDING, at);
 }
 
 static inline duckdb_pending_state
 duckdb_pending_execute_check_state(duckdb_pending_result p) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(p), ZD_PENDING_CHECK};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(p), ZD_PENDING_CHECK};
   return (duckdb_pending_state)zd_engine(ZD_OP_PENDING, at);
 }
 
@@ -604,8 +605,8 @@ static inline duckdb_state duckdb_execute_pending(duckdb_pending_result p,
 static inline duckdb_state duckdb_appender_create(duckdb_connection con,
                                                   const char *schema, const char *table,
                                                   duckdb_appender *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_APPENDER_CREATE, ZD_AT(con),
-                          0, ZD_AT(schema),      ZD_AT(table)};
+  int64_t at[ZD_SLOTS] = {0, ZD_APPENDER_CREATE,   ZSQL_ADDRESS(con),
+                          0, ZSQL_ADDRESS(schema), ZSQL_ADDRESS(table)};
   return zd_create(ZD_OP_APPENDER, at, sizeof(struct _duckdb_appender), out)
              ? DuckDBError
              : DuckDBSuccess;
@@ -616,16 +617,20 @@ static inline duckdb_state duckdb_appender_create_ext(duckdb_connection con,
                                                       const char *schema,
                                                       const char *table,
                                                       duckdb_appender *out) {
-  int64_t at[ZD_SLOTS] = {
-      0, ZD_APPENDER_CREATE, ZD_AT(con), ZD_AT(catalog), ZD_AT(schema), ZD_AT(table),
-      1};
+  int64_t at[ZD_SLOTS] = {0,
+                          ZD_APPENDER_CREATE,
+                          ZSQL_ADDRESS(con),
+                          ZSQL_ADDRESS(catalog),
+                          ZSQL_ADDRESS(schema),
+                          ZSQL_ADDRESS(table),
+                          1};
   return zd_create(ZD_OP_APPENDER, at, sizeof(struct _duckdb_appender), out)
              ? DuckDBError
              : DuckDBSuccess;
 }
 
 static inline int64_t zd_appender(duckdb_appender a, int what, int64_t argument) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(a), what, argument};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(a), what, argument};
   return zd_engine(ZD_OP_APPENDER, at);
 }
 
@@ -640,8 +645,8 @@ static inline idx_t duckdb_appender_column_count(duckdb_appender a) {
 
 static inline duckdb_logical_type duckdb_appender_column_type(duckdb_appender a,
                                                               idx_t col) {
-  return ZD_POINTER(duckdb_logical_type,
-                    zd_appender(a, ZD_APPENDER_COLUMN_TYPE, (int64_t)col));
+  return ZSQL_POINTER(duckdb_logical_type,
+                      zd_appender(a, ZD_APPENDER_COLUMN_TYPE, (int64_t)col));
 }
 
 static inline const char *duckdb_appender_error(duckdb_appender a) {
@@ -662,7 +667,7 @@ static inline duckdb_state duckdb_appender_destroy(duckdb_appender *a) {
 
 static inline duckdb_state duckdb_appender_add_column(duckdb_appender a,
                                                       const char *name) {
-  return zd_append_state(a, ZD_APPENDER_ADD_COLUMN, ZD_AT(name));
+  return zd_append_state(a, ZD_APPENDER_ADD_COLUMN, ZSQL_ADDRESS(name));
 }
 
 static inline duckdb_state duckdb_appender_clear_columns(duckdb_appender a) {
@@ -684,19 +689,19 @@ static inline duckdb_state duckdb_append_default(duckdb_appender a) {
 static inline duckdb_state duckdb_append_default_to_chunk(duckdb_appender a,
                                                           duckdb_data_chunk chunk,
                                                           idx_t col, idx_t row) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(a), ZD_APPENDER_DEFAULT_TO_CHUNK, ZD_AT(chunk),
-                          (int64_t)col, (int64_t)row};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(a), ZD_APPENDER_DEFAULT_TO_CHUNK,
+                          ZSQL_ADDRESS(chunk), (int64_t)col, (int64_t)row};
   return zd_state(ZD_OP_APPENDER, at);
 }
 
 static inline duckdb_state duckdb_append_data_chunk(duckdb_appender a,
                                                     duckdb_data_chunk chunk) {
-  return zd_append_state(a, ZD_APPENDER_CHUNK, ZD_AT(chunk));
+  return zd_append_state(a, ZD_APPENDER_CHUNK, ZSQL_ADDRESS(chunk));
 }
 
 static inline duckdb_state zd_append_cell(duckdb_appender a, int type, const void *data,
                                           idx_t length) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(a), type, ZD_AT(data), (int64_t)length};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(a), type, ZSQL_ADDRESS(data), (int64_t)length};
   return zd_state(ZD_OP_APPEND, at);
 }
 
@@ -734,8 +739,8 @@ static inline duckdb_state duckdb_append_value(duckdb_appender a, duckdb_value v
 static inline duckdb_state
 duckdb_table_description_create(duckdb_connection con, const char *schema,
                                 const char *table, duckdb_table_description *out) {
-  int64_t at[ZD_SLOTS] = {0, ZD_DESCRIBE_CREATE, ZD_AT(con),
-                          0, ZD_AT(schema),      ZD_AT(table)};
+  int64_t at[ZD_SLOTS] = {0, ZD_DESCRIBE_CREATE,   ZSQL_ADDRESS(con),
+                          0, ZSQL_ADDRESS(schema), ZSQL_ADDRESS(table)};
   return zd_create(ZD_OP_DESCRIBE, at, sizeof(struct _duckdb_table_description), out)
              ? DuckDBError
              : DuckDBSuccess;
@@ -745,9 +750,13 @@ static inline duckdb_state
 duckdb_table_description_create_ext(duckdb_connection con, const char *catalog,
                                     const char *schema, const char *table,
                                     duckdb_table_description *out) {
-  int64_t at[ZD_SLOTS] = {
-      0, ZD_DESCRIBE_CREATE, ZD_AT(con), ZD_AT(catalog), ZD_AT(schema), ZD_AT(table),
-      1};
+  int64_t at[ZD_SLOTS] = {0,
+                          ZD_DESCRIBE_CREATE,
+                          ZSQL_ADDRESS(con),
+                          ZSQL_ADDRESS(catalog),
+                          ZSQL_ADDRESS(schema),
+                          ZSQL_ADDRESS(table),
+                          1};
   return zd_create(ZD_OP_DESCRIBE, at, sizeof(struct _duckdb_table_description), out)
              ? DuckDBError
              : DuckDBSuccess;
@@ -763,7 +772,7 @@ static inline const char *duckdb_table_description_error(duckdb_table_descriptio
 
 static inline duckdb_state duckdb_column_has_default(duckdb_table_description d,
                                                      idx_t index, bool *out) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(d), ZD_DESCRIBE_DEFAULT, (int64_t)index};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(d), ZD_DESCRIBE_DEFAULT, (int64_t)index};
   duckdb_state state = out ? zd_state(ZD_OP_DESCRIBE, at) : DuckDBError;
   if (state == DuckDBSuccess) {
     *out = at[1] != 0;
@@ -781,7 +790,7 @@ static inline duckdb_state duckdb_register_logical_type(duckdb_connection con,
                                                         duckdb_logical_type type,
                                                         duckdb_create_type_info info) {
   (void)info;
-  int64_t at[ZD_SLOTS] = {ZD_AT(con), ZD_AT(type)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(con), ZSQL_ADDRESS(type)};
   return zd_state(ZD_OP_REGISTER_TYPE, at);
 }
 
@@ -798,7 +807,8 @@ typedef struct _duckdb_profiling_info {
 
 static inline int64_t zd_profile(duckdb_connection con, int what, const idx_t *path,
                                  idx_t depth, const char *key) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(con), what, ZD_AT(path), (int64_t)depth, ZD_AT(key)};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(con), what, ZSQL_ADDRESS(path), (int64_t)depth,
+                          ZSQL_ADDRESS(key)};
   return zd_engine(ZD_OP_PROFILE, at);
 }
 
@@ -853,15 +863,15 @@ static inline idx_t duckdb_profiling_info_get_child_count(duckdb_profiling_info 
 
 static inline duckdb_value duckdb_profiling_info_get_value(duckdb_profiling_info node,
                                                            const char *key) {
-  return node ? ZD_POINTER(duckdb_value, zd_profile(node->con, ZD_PROFILE_VALUE,
-                                                    node->path, node->depth, key))
+  return node ? ZSQL_POINTER(duckdb_value, zd_profile(node->con, ZD_PROFILE_VALUE,
+                                                      node->path, node->depth, key))
               : NULL;
 }
 
 static inline duckdb_value
 duckdb_profiling_info_get_metrics(duckdb_profiling_info node) {
-  return node ? ZD_POINTER(duckdb_value, zd_profile(node->con, ZD_PROFILE_METRICS,
-                                                    node->path, node->depth, NULL))
+  return node ? ZSQL_POINTER(duckdb_value, zd_profile(node->con, ZD_PROFILE_METRICS,
+                                                      node->path, node->depth, NULL))
               : NULL;
 }
 
@@ -878,7 +888,7 @@ static inline void duckdb_disconnect(duckdb_connection *con) {
 /* ---- tasks ---- */
 
 static inline int64_t zd_tasks(void *handle, int what, idx_t count) {
-  int64_t at[ZD_SLOTS] = {ZD_AT(handle), what, (int64_t)count};
+  int64_t at[ZD_SLOTS] = {ZSQL_ADDRESS(handle), what, (int64_t)count};
   return zd_engine(ZD_OP_TASKS, at);
 }
 
@@ -888,7 +898,7 @@ static inline void duckdb_execute_tasks(duckdb_database db, idx_t count) {
 
 static inline duckdb_task_state duckdb_create_task_state(duckdb_database db) {
   zd_object *state = NULL;
-  int64_t at[ZD_SLOTS] = {0, ZD_TASK_STATE, ZD_AT(db)};
+  int64_t at[ZD_SLOTS] = {0, ZD_TASK_STATE, ZSQL_ADDRESS(db)};
   zd_create(ZD_OP_NEW, at, sizeof(zd_object), &state);
   return state;
 }
